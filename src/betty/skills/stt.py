@@ -3,14 +3,13 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
-import warnings
 
 import numpy as np
 import sounddevice as sd
 from scipy.io import wavfile
 from scipy.signal import resample_poly
-import whisper
 
 
 SAMPLE_RATE = 16_000
@@ -20,12 +19,7 @@ COMMAND_START_TIMEOUT = 4
 COMMAND_MAX_DURATION = 10
 COMMAND_END_SILENCE = 0.8
 VAD_RMS_THRESHOLD = 120
-WHISPER_INITIAL_PROMPT = (
-    "Betty. Comandos em português brasileiro: que horas são, "
-    "próxima música, pausa a música."
-)
-
-warnings.filterwarnings("ignore", category=UserWarning, module="whisper")
+PARAKEET_MODEL_NAME = "nvidia/parakeet-tdt-0.6b-v3"
 
 _model = None
 _wake_word_model = None
@@ -47,18 +41,29 @@ class TranscriptionError(RuntimeError):
 def get_model():
     global _model
     if _model is None:
-        model_name = os.getenv("BETTY_WHISPER_MODEL", "small")
         try:
-            _model = whisper.load_model(model_name, device="cpu")
-        except (OSError, RuntimeError) as error:
+            import nemo.collections.asr as nemo_asr
+        except ImportError as error:
             raise TranscriptionError(
-                f"Não foi possível carregar o modelo Whisper '{model_name}': {error}"
+                "A dependência NVIDIA NeMo não está instalada. Execute 'uv sync' "
+                "na raiz do projeto."
+            ) from error
+
+        model_name = os.getenv("BETTY_PARAKEET_MODEL", PARAKEET_MODEL_NAME)
+        try:
+            _model = nemo_asr.models.ASRModel.from_pretrained(
+                model_name=model_name,
+                map_location="cpu",
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            raise TranscriptionError(
+                f"Não foi possível carregar o modelo Parakeet '{model_name}': {error}"
             ) from error
     return _model
 
 
 def transcribe_audio(audio, sample_rate=SAMPLE_RATE):
-    """Transcreve áudio mono em português usando o Whisper local."""
+    """Transcreve áudio mono em português usando o Parakeet local."""
     if sample_rate <= 0:
         raise ValueError("A taxa de amostragem deve ser maior que zero.")
 
@@ -86,22 +91,18 @@ def transcribe_audio(audio, sample_rate=SAMPLE_RATE):
         ).astype(np.float32, copy=False)
 
     try:
-        result = get_model().transcribe(
-            samples,
-            fp16=False,
-            language="pt",
-            temperature=0,
-            condition_on_previous_text=False,
-            initial_prompt=WHISPER_INITIAL_PROMPT,
-        )
+        with tempfile.TemporaryDirectory(prefix="betty-parakeet-") as temp_dir:
+            audio_path = Path(temp_dir) / "command.wav"
+            wavfile.write(audio_path, SAMPLE_RATE, samples)
+            result = get_model().transcribe([str(audio_path)], batch_size=1)
     except (OSError, RuntimeError, ValueError) as error:
         raise TranscriptionError(f"Falha ao transcrever o áudio: {error}") from error
 
-    return result["text"].strip()
+    return result[0].text.strip()
 
 
 def listen(filename="input.wav", duration=5, fs=SAMPLE_RATE):
-    """Grava uma entrada curta e a transcreve com o Whisper."""
+    """Grava uma entrada curta e a transcreve com o Parakeet."""
     if duration <= 0:
         raise ValueError("A duração da gravação deve ser maior que zero.")
     if fs <= 0:
@@ -264,7 +265,7 @@ def _remove_wake_word(text):
 
 
 def listen_for_command(stop_event=None, should_pause=None):
-    """Aguarda Betty localmente e transcreve apenas o comando com o Whisper."""
+    """Aguarda Betty localmente e transcreve apenas o comando com o Parakeet."""
     recognizer = _create_wake_word_recognizer()
     command_audio = None
 

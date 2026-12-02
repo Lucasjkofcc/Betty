@@ -180,10 +180,9 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
   - Converte texto em fala
 
 - `listen_for_command()`
-  - Monitora o microfone localmente com um modelo português do Vosk, restringindo o vocabulário de ativação a “Betty”; o Whisper só transcreve após a ativação
-
+  - Monitora o microfone localmente com um modelo português do Vosk, restringindo o vocabulário de ativação a “Betty”; o Parakeet só transcreve após a ativação
 - `listen(filename="input.wav", duration=5, fs=16000)`
-  - Captura uma entrada curta e a transcreve em português com Whisper
+  - Captura uma entrada curta e a transcreve em português com Parakeet
 
 - `audio_worker()`
   - Thread responsável por tocar a fila de áudio
@@ -194,11 +193,11 @@ uv sync
 uv run betty
 ```
 ### Wake Word
-Depois de detectar “Betty”, a escuta aguarda até quatro segundos pelo início do comando e encerra a captura após 0,8 segundo de silêncio. Assim, uma pausa breve entre a ativação e o comando não é confundida com o fim da fala. O Whisper recebe um contexto curto de comandos em português, e a transcrição alternativa “Batch” para a ativação é descartada. Respostas curtas como “horário” também são interpretadas como pedido da hora.
+Depois de detectar “Betty”, a escuta aguarda até quatro segundos pelo início do comando e encerra a captura após 0,8 segundo de silêncio. Assim, uma pausa breve entre a ativação e o comando não é confundida com o fim da fala. O Parakeet reconhece automaticamente o idioma; a transcrição alternativa “Batch” para a ativação é descartada. Respostas curtas como “horário” também são interpretadas como pedido da hora.
 
 No Linux, instale o PortAudio do sistema (por exemplo, `sudo apt install libportaudio2`) e permita acesso ao microfone. No Windows, habilite o acesso ao microfone nas configurações de privacidade. Você pode digitar comandos no prompt enquanto a Betty aguarda “Betty” no microfone; ambos passam pela mesma interpretação de intenções. Diga “Betty, pare” ou “Betty, desativar” para interromper a escuta por voz sem desativar a entrada de texto. `Ctrl+C` encerra o processo.
 
-O Whisper usa o modelo `small` em CPU por padrão; defina `BETTY_WHISPER_MODEL=base` se preferir reduzir o consumo de recursos, com possível redução de precisão.
+O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo na primeira execução (são necessários pelo menos 2 GB de RAM). Defina `BETTY_PARAKEET_MODEL` para usar outro modelo compatível com NeMo.
 
 - `clean_text(text)`
   - Limpa o texto antes de gerar fala

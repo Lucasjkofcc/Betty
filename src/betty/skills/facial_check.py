@@ -1,16 +1,14 @@
-
 import time
 import subprocess as sp
 import threading
+import sys
 from pathlib import Path
 
 import cv2
 
 
 MODEL_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "models"
-    / "face_detection_yunet_2023mar.onnx"
+    Path(__file__).resolve().parents[3] / "models" / "face_detection_yunet_2023mar.onnx"
 )
 
 RESOLUCAO = (320, 240)
@@ -20,12 +18,41 @@ INTERVALO = 0.2  # Cerca de 5 detecções por segundo
 mostrar_deteccao = threading.Event()
 
 
+def pausar_e_bloquear():
+    if sys.platform.startswith("win"):
+        import ctypes
+
+        WM_APPCOMMAND = 0x319
+        APPCOMMAND_MEDIA_PAUSE = 47
+        HWND_BROADCAST = 0xFFFF
+
+        ctypes.windll.user32.SendMessageW(
+            HWND_BROADCAST,
+            WM_APPCOMMAND,
+            0,
+            APPCOMMAND_MEDIA_PAUSE << 16,
+        )
+
+        if not ctypes.windll.user32.LockWorkStation():
+            raise ctypes.WinError()
+        return
+
+    sp.Popen(
+        ["playerctl", "--all-players", "pause"],
+        stdout=sp.DEVNULL,
+        stderr=sp.DEVNULL,
+    )
+    sp.Popen(
+        ["hyprlock"],
+        stdout=sp.DEVNULL,
+        stderr=sp.DEVNULL,
+    )
+
+
 def has_camera() -> bool:
     cap = None
     try:
-        cv2.utils.logging.setLogLevel(
-            cv2.utils.logging.LOG_LEVEL_SILENT
-        )
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
         cap = cv2.VideoCapture(0)
         return cap.isOpened()
     except cv2.error as error:
@@ -82,22 +109,8 @@ def facial_check():
                 ultimo_rosto = time.monotonic()
                 bloqueado = False
 
-            elif (
-                time.monotonic() - ultimo_rosto >= tempo_delay
-                and not bloqueado
-            ):
-                sp.Popen(
-                    ["playerctl", "--all-players", "pause"],
-                    stdout=sp.DEVNULL,
-                    stderr=sp.DEVNULL,
-                )
-
-                sp.Popen(
-                    ["hyprlock"],
-                    stdout=sp.DEVNULL,
-                    stderr=sp.DEVNULL,
-                )
-
+            elif time.monotonic() - ultimo_rosto >= tempo_delay and not bloqueado:
+                pausar_e_bloquear()
                 bloqueado = True
 
             # Desenha os retângulos somente quando solicitado.
@@ -119,9 +132,7 @@ def facial_check():
                     mostrar_deteccao.clear()
                     cv2.destroyAllWindows()
 
-            restante = INTERVALO - (
-                time.monotonic() - inicio
-            )
+            restante = INTERVALO - (time.monotonic() - inicio)
 
             if restante > 0:
                 time.sleep(restante)
