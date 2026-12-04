@@ -40,6 +40,8 @@ def monitor_mouse_activity() -> None:
                     ["hyprctl", "cursorpos"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                     timeout=3,
                 )

@@ -1,5 +1,5 @@
 from datetime import datetime
 def get_time():
     agora = datetime.now()
-    hora_atual = agora.strftime("%H:%M:%S")
+    hora_atual = agora.strftime("%H:%M")
     return hora_atual

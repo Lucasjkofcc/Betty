@@ -34,6 +34,8 @@ def ocr():
             capture_output=True,
             text=True,
             check=True,
+            encoding="utf-8",
+            errors="replace",
         )
         return result.stdout.strip()
     finally:

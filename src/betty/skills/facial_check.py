@@ -6,6 +6,8 @@ from pathlib import Path
 
 import cv2
 
+from .media import pausar_temporario
+
 
 MODEL_PATH = (
     Path(__file__).resolve().parents[3] / "models" / "face_detection_yunet_2023mar.onnx"
@@ -22,19 +24,23 @@ def pausar_e_bloquear():
     if sys.platform.startswith("win"):
         import ctypes
 
-        WM_APPCOMMAND = 0x319
-        APPCOMMAND_MEDIA_PAUSE = 47
-        HWND_BROADCAST = 0xFFFF
+        try:
+            if not pausar_temporario(wait=True):
+                print("[Betty] Não foi possível pausar o Spotify antes de bloquear.")
 
-        ctypes.windll.user32.SendMessageW(
-            HWND_BROADCAST,
-            WM_APPCOMMAND,
-            0,
-            APPCOMMAND_MEDIA_PAUSE << 16,
-        )
+            WM_APPCOMMAND = 0x319
+            APPCOMMAND_MEDIA_PAUSE = 47
+            HWND_BROADCAST = 0xFFFF
 
-        if not ctypes.windll.user32.LockWorkStation():
-            raise ctypes.WinError()
+            ctypes.windll.user32.SendMessageW(
+                HWND_BROADCAST,
+                WM_APPCOMMAND,
+                0,
+                APPCOMMAND_MEDIA_PAUSE << 16,
+            )
+        finally:
+            if not ctypes.windll.user32.LockWorkStation():
+                raise ctypes.WinError()
         return
 
     sp.Popen(
@@ -64,7 +70,7 @@ def has_camera() -> bool:
 
 
 def facial_check():
-    tempo_delay = 15
+    tempo_delay = 20
     ultimo_rosto = time.monotonic()
     bloqueado = False
 

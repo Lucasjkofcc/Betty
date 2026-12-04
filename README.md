@@ -24,7 +24,8 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 
 - `facial_check()`
   - Detecta rostos com OpenCV
-  - Se não houver rosto por 15 segundos, pausa todos os players e bloqueia a tela com `hyprlock`
+  - Se não houver rosto por 20 segundos, pausa a música antes de bloquear a tela
+    (controle do Spotify e comando de mídia no Windows; `playerctl` e `hyprlock` no Linux)
 
 - `monitor()`
   - Checa bateria e CPU periodicamente
@@ -76,31 +77,34 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 ### 3. IA e classificação de comandos
 
 - `classify(text, history="")`
-  - Decide qual ação a Betty deve executar com base no comando e no histórico
+  - Roteia a intenção em uma única chamada local e valida a sintaxe do comando antes da execução
 
 - `conversar(texto, history="")`
-  - Mantém conversa natural usando o modelo local
+  - Responde naturalmente com histórico recente, sem executar ferramentas
 
 - `personalizar_resposta(texto)`
-  - Ajusta a resposta para o estilo da Betty
+  - Aplica o estilo da Betty localmente, sem uma chamada adicional ao modelo
 
 - `summarize_search(query, results)`
-  - Resumiza resultados de busca para resposta em voz/texto
-
-- `_run_ollama(prompt, *, check=False)`
-  - Executa o modelo Ollama local
+  - Resume resultados do Ollama local e valida os marcadores de valores numéricos
 
 - `ask_qwen(text, history="")`
-  - Faz perguntas diretamente ao modelo
+  - Faz uma chamada ao cliente persistente do Ollama local
 
 - `finalizar_resposta(texto)`
   - Finaliza e organiza resposta para o usuário
 
-- `garantir_reclamacao(texto)`
-  - Garante uma resposta no tom da Betty
+- `garantir_reclamacao(texto, context="")`
+  - Acrescenta reclamações variadas e ocasionais; `BETTY_COMPLAINT_RATE` configura a frequência (padrão `0.35`)
+
+- `validate_command(response, user_text="")`
+  - Rejeita comandos fora do formato documentado antes de serem executados
+
+- `POWEROFF` / `REBOOT`
+  - Exigem confirmação explícita correspondente em até 60 segundos
 
 - `_indice_em_letras(indice)`
-  - Utilitário para conversão de índices em letras
+  - Codifica os marcadores usados para preservar valores numéricos
 
 ### 4. Memória
 
@@ -195,7 +199,7 @@ uv run betty
 ### Wake Word
 Depois de detectar “Betty”, a escuta aguarda até quatro segundos pelo início do comando e encerra a captura após 0,8 segundo de silêncio. Assim, uma pausa breve entre a ativação e o comando não é confundida com o fim da fala. O Parakeet reconhece automaticamente o idioma; a transcrição alternativa “Batch” para a ativação é descartada. Respostas curtas como “horário” também são interpretadas como pedido da hora.
 
-No Linux, instale o PortAudio do sistema (por exemplo, `sudo apt install libportaudio2`) e permita acesso ao microfone. No Windows, habilite o acesso ao microfone nas configurações de privacidade. Você pode digitar comandos no prompt enquanto a Betty aguarda “Betty” no microfone; ambos passam pela mesma interpretação de intenções. Diga “Betty, pare” ou “Betty, desativar” para interromper a escuta por voz sem desativar a entrada de texto. `Ctrl+C` encerra o processo.
+No Linux, instale o PortAudio do sistema (por exemplo, `sudo apt install libportaudio2`) e permita acesso ao microfone. No Windows, habilite o acesso ao microfone nas configurações de privacidade. Para escolher um microfone pelo nome, defina `BETTY_INPUT_DEVICE` com uma parte do nome do dispositivo; o `run.bat` seleciona o headset G06-BT. Você pode digitar comandos no prompt enquanto a Betty aguarda “Betty” no microfone; ambos passam pela mesma interpretação de intenções. Diga “Betty, pare” ou “Betty, desativar” para interromper a escuta por voz sem desativar a entrada de texto. `Ctrl+C` encerra o processo.
 
 O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo na primeira execução (são necessários pelo menos 2 GB de RAM). Defina `BETTY_PARAKEET_MODEL` para usar outro modelo compatível com NeMo.
 
@@ -246,6 +250,39 @@ O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo
 - `anterior_media()`
   - Volta para a mídia anterior
 
+- `media_status()`, `media_play(query)`, `media_pause()`, `media_resume()`,
+  `media_next()` e `media_previous()`
+  - Consultam e controlam MPRIS no Linux e Spotify por SMTC no Windows
+
+- Comando de voz “pausar a música”
+  - Pausa a reprodução sem retomá-la automaticamente
+
+### Integração com WhatsApp e música
+
+- O fluxo normal procura o destinatário diretamente na conversa/chave de busca
+  do WhatsApp Web. Não é necessário cadastrar contatos manualmente.
+- Cadastrar nomes e telefones em `whatsapp_contacts.json` continua sendo opcional
+  para recursos antigos ou apelidos personalizados; esse cadastro não é usado
+  para decidir números no envio automático.
+- A integração usa Chrome, Chromium ou Edge no Linux/Windows por DevTools
+  Protocol. Ela não usa API oficial paga, não salva senha e não contorna login.
+- O WhatsApp Web precisa estar autenticado no perfil usado pela Betty.
+  Configure `BETTY_WHATSAPP_BROWSER` com o executável do navegador ou
+  `BETTY_WHATSAPP_PROFILE` com o diretório de perfil, se necessário.
+- A Betty busca o nome do contato pela interface, evita seleções ambíguas,
+  prepara a mensagem e exige confirmação. Após confirmar, ela clica no botão
+  de envio e só anuncia sucesso quando a mensagem aparece na conversa.
+- Comandos disponíveis:
+  `WHATSAPP_FIND_CONTACT|nome`,
+  `WHATSAPP_ADD_CONTACT|nome|telefone`,
+  `WHATSAPP_PREPARE|nome|mensagem`,
+  `WHATSAPP_STATUS` e `WHATSAPP_DISCONNECT`.
+- Música usa MPRIS/`playerctl` no Linux e `libspotifyctl` no Windows.
+- `MUSIC_PLAY|consulta` abre uma pesquisa no Spotify quando disponível.
+  A implementação não escolhe um resultado ambíguo automaticamente.
+- `MUSIC_PAUSE`, `MUSIC_RESUME`, `MUSIC_NEXT`, `MUSIC_PREVIOUS` e
+  `MUSIC_CURRENT` controlam o player compatível disponível.
+
 - `musica(comando)`
   - Comandos simples para controle de mídia via `playerctl`
   - Ações: `proxima`, `anterior`, `pausar`, `continuar`
@@ -253,7 +290,10 @@ O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo
 ### 9. Programas, jogos e desktop
 
 - `open_program(program)`
-  - Abre um programa ou aplicativo
+  - Procura o aplicativo pelo nome no `PATH` e nas listas/locais de aplicativos instalados do sistema
+  - Mantém um catálogo SQLite no cache do usuário, carregado na inicialização; mudanças nos diretórios monitorados acionam atualização incremental e uma reconciliação periódica remove entradas obsoletas
+  - Se o nome não estiver no catálogo, faz uma busca direcionada nas fontes nativas antes de informar que não encontrou o aplicativo
+  - `open_program("whatsapp")` abre `https://web.whatsapp.com` no Firefox
 
 - `open_steam_game(game)`
   - Abre um jogo pela Steam

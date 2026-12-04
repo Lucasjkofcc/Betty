@@ -13,7 +13,7 @@ from scipy.signal import resample_poly
 
 
 SAMPLE_RATE = 16_000
-WAKE_WORD_GRAMMAR = ["betty", "beti", "bete"]
+WAKE_WORD_GRAMMAR = ["betty", "beti", "bete", "[unk]"]
 WAKE_WORD_BLOCK_SIZE = 1_600
 COMMAND_START_TIMEOUT = 4
 COMMAND_MAX_DURATION = 10
@@ -36,6 +36,33 @@ class MicrophoneError(RuntimeError):
 
 class TranscriptionError(RuntimeError):
     pass
+
+
+def _get_input_device():
+    device_name = os.getenv("BETTY_INPUT_DEVICE")
+    if not device_name:
+        return None
+
+    for index, device in enumerate(sd.query_devices()):
+        if (
+            device["max_input_channels"] > 0
+            and device_name.casefold() in device["name"].casefold()
+        ):
+            try:
+                sd.check_input_settings(
+                    device=index,
+                    channels=1,
+                    dtype="int16",
+                    samplerate=SAMPLE_RATE,
+                )
+            except sd.PortAudioError:
+                continue
+            return index
+
+    raise MicrophoneError(
+        f"Não encontrei um microfone chamado '{device_name}' "
+        f"compatível com {SAMPLE_RATE} Hz."
+    )
 
 
 def get_model():
@@ -115,6 +142,7 @@ def listen(filename="input.wav", duration=5, fs=SAMPLE_RATE):
                 samplerate=fs,
                 channels=1,
                 dtype="int16",
+                device=_get_input_device(),
             )
             sd.wait()
     except sd.PortAudioError as error:
@@ -276,6 +304,7 @@ def listen_for_command(stop_event=None, should_pause=None):
                 channels=1,
                 dtype="int16",
                 blocksize=WAKE_WORD_BLOCK_SIZE,
+                device=_get_input_device(),
             ) as stream:
                 print(
                     '[Betty] Aguardando a palavra de ativação "Betty" '
@@ -306,6 +335,7 @@ def listen_for_command(stop_event=None, should_pause=None):
                         ) from error
 
                     if _contains_wake_word(detected_text):
+                        print("[Betty] Palavra de ativação detectada.")
                         command_audio = _capture_command(
                             stream,
                             frame,
@@ -329,9 +359,17 @@ def listen_for_command(stop_event=None, should_pause=None):
     except TranscriptionError as error:
         print(f"[Betty] {error}")
         return ""
-    return _remove_wake_word(text)
+    text = _remove_wake_word(text)
+    if not text:
+        print("[Betty] Não consegui transcrever o comando após a ativação.")
+    return text
 
 
 def _contains_wake_word(text):
-    words = set(re.findall(r"[a-z]+", text.casefold()))
-    return bool(words.intersection({"betty", "beti", "bety", "bete"}))
+    match = re.match(r"\s*([a-z]+)", text.casefold())
+    return match is not None and match.group(1) in {
+        "betty",
+        "beti",
+        "bety",
+        "bete",
+    }

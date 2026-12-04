@@ -6,7 +6,14 @@ from .stt import (
     MicrophoneError,
     WakeWordConfigurationError,
 )
-from .program import open_program, open_steam_game
+from .program import (
+    open_program,
+    open_steam_game,
+)
+from .application_index import (
+    initialize_application_index,
+    stop_application_index,
+)
 from .system import (
     cpu_info,
     cpu_check,
@@ -39,6 +46,22 @@ from .media import (
     retomar_temporario,
     proxima_media,
     anterior_media,
+    media_status,
+    media_play,
+    media_pause,
+    media_resume,
+    media_next,
+    media_previous,
+)
+from .whatsapp import (
+    WhatsAppError,
+    add_contact,
+    remove_contact,
+    resolve_contact,
+    prepare_whatsapp_message,
+    open_whatsapp_url,
+    send_whatsapp_prepared,
+    whatsapp_status,
 )
 from .attention import (
     check_attention,

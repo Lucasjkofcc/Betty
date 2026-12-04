@@ -4,7 +4,9 @@ def volume_now():
     result = subprocess.run(
         ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
         capture_output=True,
-        text=True
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
     parts = result.stdout.split()

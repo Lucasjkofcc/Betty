@@ -3,6 +3,9 @@ import threading
 import random
 import sys
 import queue
+import re
+import unicodedata
+import sqlite3
 
 from .skills import (
     battery_check,
@@ -46,6 +49,22 @@ from .skills import (
     mouse_active_within,
     monitor_spelling,
     register_interaction,
+    initialize_application_index,
+    stop_application_index,
+    WhatsAppError,
+    add_contact,
+    remove_contact,
+    resolve_contact,
+    prepare_whatsapp_message,
+    open_whatsapp_url,
+    send_whatsapp_prepared,
+    whatsapp_status,
+    media_status,
+    media_play,
+    media_pause,
+    media_resume,
+    media_next,
+    media_previous,
 )
 
 # Importamos o is_speaking para sincronização
@@ -64,6 +83,7 @@ from .qwen import (
 from .memory import save_memory, get_memory
 
 history = []
+_active_user_thread_id = None
 print("[Betty] iniciada, eu diria")
 
 modo_voz = True
@@ -76,6 +96,21 @@ voice_commands = queue.Queue()
 text_commands = queue.Queue()
 shutdown_requested = threading.Event()
 battery_available = False
+pending_critical_action = None
+CRITICAL_CONFIRMATION_SECONDS = 60
+pending_whatsapp_action = None
+WHATSAPP_CONFIRMATION_SECONDS = 60
+
+
+def _append_history(role, texto):
+    normalized = re.sub(r"\s+", " ", texto).strip()
+    if normalized:
+        history.append(f"{role}: {normalized}")
+        del history[:-20]
+
+
+def _history_context():
+    return "\n".join(history[-20:])
 
 
 
@@ -83,6 +118,8 @@ def responder(texto, *, personalizar=True, fala=None):
     if texto is None:
         return
     resposta = personalizar_resposta(texto) if personalizar else texto
+    if _active_user_thread_id == threading.get_ident():
+        _append_history("Betty", resposta)
     print(f"[Betty] {resposta}")
 
     pausar_temporario()
@@ -126,8 +163,137 @@ def monitor_screen():
         finally:
             screen_task_in_progress.clear()
 
+def _is_pause_media_command(comando):
+    normalized = unicodedata.normalize("NFD", comando.casefold())
+    normalized = normalized.encode("ascii", "ignore").decode("ascii")
+    words = set(re.findall(r"\w+", normalized))
+
+    return bool(words & {"pausa", "pausar", "pause", "parar", "pare"}) and bool(
+        words & {"musica", "som", "midia", "spotify", "player"}
+    )
+
+
+def _handle_pending_critical_action(comando):
+    global pending_critical_action
+    if pending_critical_action is None:
+        return False
+
+    action, expires_at = pending_critical_action
+    normalized = unicodedata.normalize("NFD", comando.casefold().strip())
+    normalized = normalized.encode("ascii", "ignore").decode("ascii")
+    normalized = normalized.strip(" \t.,!?;:")
+
+    if time.monotonic() > expires_at:
+        pending_critical_action = None
+        if normalized in {
+            "confirmar desligamento",
+            "confirmar reinicializacao",
+        }:
+            responder(
+                finalizar_resposta("A confirmação expirou; nenhuma ação foi executada."),
+                personalizar=False,
+            )
+            return True
+        return False
+
+    expected_confirmation = {
+        "POWEROFF": "confirmar desligamento",
+        "REBOOT": "confirmar reinicializacao",
+    }[action]
+    if normalized == expected_confirmation:
+        pending_critical_action = None
+        if action == "POWEROFF":
+            poweroff()
+        else:
+            reboot()
+        return True
+
+    if normalized in {
+        "cancelar",
+        "cancela",
+        "nao",
+        "nunca",
+        "deixa",
+        "pare",
+        "sair",
+        "desativar",
+    }:
+        pending_critical_action = None
+        responder(finalizar_resposta("Ação cancelada."), personalizar=False)
+        return True
+
+    pending_critical_action = None
+    return False
+
+
+def _handle_pending_whatsapp_action(comando):
+    global pending_whatsapp_action
+    if pending_whatsapp_action is None:
+        return False
+
+    prepared, expires_at = pending_whatsapp_action
+    normalized = unicodedata.normalize("NFD", comando.casefold().strip())
+    normalized = normalized.encode("ascii", "ignore").decode("ascii")
+    normalized = normalized.strip(" \t.,!?;:")
+
+    if time.monotonic() > expires_at:
+        pending_whatsapp_action = None
+        responder(
+            finalizar_resposta(
+                "A confirmação expirou; a mensagem não foi preparada no WhatsApp."
+            ),
+            personalizar=False,
+        )
+        return True
+
+    if normalized in {
+        "sim",
+        "pode enviar",
+        "envia",
+        "confirmar",
+        "confirmar envio",
+        "prosseguir",
+    }:
+        pending_whatsapp_action = None
+        try:
+            sent = send_whatsapp_prepared(prepared)
+        except WhatsAppError as error:
+            responder(f"Não consegui concluir o envio no WhatsApp: {error}")
+            return True
+        responder(
+            f"Mensagem enviada para {sent['contact']}, eu diria.",
+            personalizar=False,
+        )
+        return True
+
+    if normalized in {
+        "nao",
+        "cancelar",
+        "cancela",
+        "nunca",
+        "deixa",
+    }:
+        pending_whatsapp_action = None
+        responder(
+            finalizar_resposta("Mensagem cancelada; nada foi enviado."),
+            personalizar=False,
+        )
+        return True
+
+    pending_whatsapp_action = None
+    return False
+
+
 def _processar_comando(comando):
-    global modo_voz
+    global modo_voz, pending_critical_action, pending_whatsapp_action
+
+    contexto = _history_context()
+    _append_history("Usuário", comando)
+
+    if _handle_pending_critical_action(comando):
+        return
+    if _handle_pending_whatsapp_action(comando):
+        return
 
     if comando.lower().strip() == "voz":
         modo_voz = True
@@ -147,17 +313,25 @@ def _processar_comando(comando):
         responder("Modo voz desativado.")
         return
 
-    contexto = "\n".join(f"Usuário: {mensagem}" for mensagem in history[-10:])
-
     comando_normalizado = comando.casefold().strip(" \t.,!?;:")
     if comando_normalizado in {"hora", "horas", "horário", "horario"}:
         acao = "TIME"
+    elif _is_pause_media_command(comando):
+        acao = "PAUSE_MEDIA"
     else:
-        acao = classify(comando, contexto)
+        try:
+            acao = classify(comando, contexto)
+        except RuntimeError as error:
+            print(f"[Betty] Falha no roteador local: {error}")
+            responder(
+                finalizar_resposta(
+                    "Não consegui acessar o modelo local. Verifique se o Ollama está em execução e se o modelo qwen2.5:3b está instalado."
+                ),
+                personalizar=False,
+            )
+            return
 
     #print(f"[Betty] IA: {acao!r}")
-
-    history.append(comando)
 
     if acao == "TIME":
         resultado = f"São {get_time()}."
@@ -189,10 +363,28 @@ def _processar_comando(comando):
         responder(resultado)
 
     elif acao == "POWEROFF":
-        poweroff()
+        pending_critical_action = (
+            "POWEROFF",
+            time.monotonic() + CRITICAL_CONFIRMATION_SECONDS,
+        )
+        responder(
+            finalizar_resposta(
+                "Confirme o desligamento respondendo confirmar desligamento."
+            ),
+            personalizar=False,
+        )
 
     elif acao == "REBOOT":
-        reboot()
+        pending_critical_action = (
+            "REBOOT",
+            time.monotonic() + CRITICAL_CONFIRMATION_SECONDS,
+        )
+        responder(
+            finalizar_resposta(
+                "Confirme a reinicialização respondendo confirmar reinicialização."
+            ),
+            personalizar=False,
+        )
 
     elif acao.startswith("VOLUME_UP"):
         partes = acao.split()
@@ -208,9 +400,9 @@ def _processar_comando(comando):
     elif acao == "TEMPERATURE":
         temperatura = int(round(get_temperature()))
         responder(
-            f"{temperatura}°C",
+            finalizar_resposta(f"{temperatura}°C"),
             personalizar=False,
-            fala=f"{temperatura} graus Celsius",
+            fala=finalizar_resposta(f"{temperatura} graus Celsius"),
         )
 
     elif acao.startswith("CREATE_REMINDER|"):
@@ -310,6 +502,125 @@ def _processar_comando(comando):
         responder(resultado)
     elif acao == "PREVIOUS_MEDIA":
         anterior_media()
+    elif acao == "PAUSE_MEDIA":
+        if pausar_temporario(wait=True):
+            print("[Betty] Música pausada.")
+        else:
+            print("[Betty] Não consegui pausar a música.")
+
+    elif acao in {"MUSIC_PLAY", "MUSIC_RESUME"}:
+        result = media_resume()
+        if result["status"] == "playing":
+            responder("A reprodução foi retomada.")
+        else:
+            responder("Não consegui retomar a reprodução do player disponível.")
+
+    elif acao.startswith("MUSIC_PLAY|"):
+        query = acao.partition("|")[2].strip()
+        result = media_play(query)
+        if result["status"] == "search_opened":
+            responder(f"Pesquisei {query} no player de música.")
+        else:
+            responder("Não encontrei um player compatível para reproduzir essa música.")
+
+    elif acao == "MUSIC_PAUSE":
+        result = media_pause()
+        responder(
+            "Música pausada."
+            if result["status"] == "paused"
+            else "Não consegui pausar o player disponível."
+        )
+
+    elif acao == "MUSIC_NEXT":
+        result = media_next()
+        responder(
+            "Avançando para a próxima música."
+            if result["status"] == "changed"
+            else "Não consegui avançar a música no player disponível."
+        )
+
+    elif acao == "MUSIC_PREVIOUS":
+        result = media_previous()
+        responder(
+            "Voltando para a música anterior."
+            if result["status"] == "changed"
+            else "Não consegui voltar para a música anterior."
+        )
+
+    elif acao == "MUSIC_CURRENT":
+        result = media_status()
+        if result["status"] == "unavailable":
+            responder("Não há um player compatível disponível.")
+        elif result.get("track"):
+            responder(f"Está tocando: {result['track']}.")
+        else:
+            responder("Não consegui identificar a música atual.")
+
+    elif acao.startswith("WHATSAPP_FIND_CONTACT|"):
+        name = acao.partition("|")[2].strip()
+        matches = resolve_contact(name)
+        if not matches:
+            responder(
+                f"Não encontrei um contato chamado {name}. "
+                "Informe o nome e o telefone para cadastrar."
+            )
+        elif len(matches) > 1:
+            responder(
+                "Encontrei contatos semelhantes: "
+                + ", ".join(match["name"] for match in matches)
+                + ". Diga o nome completo."
+            )
+        else:
+            responder(f"Contato encontrado: {matches[0]['name']}.")
+
+    elif acao.startswith("WHATSAPP_ADD_CONTACT|"):
+        _, name, phone = acao.split("|", 2)
+        try:
+            contact = add_contact(name, phone)
+        except WhatsAppError as error:
+            responder(f"Não consegui cadastrar o contato: {error}")
+        else:
+            responder(f"Contato {contact['name']} cadastrado.")
+
+    elif acao.startswith("WHATSAPP_PREPARE|"):
+        parts = acao.split("|", 2)
+        if len(parts) != 3:
+            responder("Informe o contato e a mensagem.")
+        else:
+            try:
+                prepared = prepare_whatsapp_message(parts[1], parts[2])
+            except WhatsAppError as error:
+                responder(str(error))
+            else:
+                if prepared["status"] == "ambiguous":
+                    responder(
+                        "Há mais de um contato possível: "
+                        + ", ".join(prepared["contacts"])
+                        + ". Diga o nome completo."
+                    )
+                else:
+                    pending_whatsapp_action = (
+                        prepared,
+                        time.monotonic() + WHATSAPP_CONFIRMATION_SECONDS,
+                    )
+                    responder(
+                        f"Vou preparar para {prepared['contact']}: "
+                        f"'{prepared['message']}'. Posso abrir o WhatsApp?",
+                        personalizar=False,
+                    )
+
+    elif acao == "WHATSAPP_STATUS":
+        status = whatsapp_status()
+        responder(
+            f"O WhatsApp Web usa busca nativa em Chrome/Edge; "
+            f"{status['optional_contacts']} contato(s) opcional(is) cadastrado(s)."
+        )
+
+    elif acao == "WHATSAPP_DISCONNECT":
+        responder(
+            "Não guardo sessão nem senha do WhatsApp. "
+            "Saia da conta diretamente no WhatsApp Web quando desejar."
+        )
 
     elif acao.startswith("OPEN_PROGRAM"):
         partes = acao.split(maxsplit=1)
@@ -343,9 +654,20 @@ def _processar_comando(comando):
             responder(resultado)
             return
 
-        resumo = summarize_search(query, resultados)
+        try:
+            resumo = summarize_search(query, resultados)
+        except RuntimeError as error:
+            print(f"[Betty] Falha ao resumir a pesquisa: {error}")
+            responder(
+                finalizar_resposta(
+                    "Não consegui resumir os resultados com o modelo local."
+                ),
+                personalizar=False,
+            )
+            return
 
         print(f"[Betty] {resumo}")
+        _append_history("Betty", resumo)
         speak(resumo)
     elif acao.startswith("SAVE_MEMORY|"):
         comando_lower = comando.lower().strip()
@@ -396,10 +718,6 @@ def _processar_comando(comando):
                 resultado = f"Na minha memória, é: {valor}. Eu diria"
 
             responder(resultado)
-    elif acao == "POWEROFF":
-        poweroff()
-    elif acao == "REBOOT":
-        reboot()
     elif acao.startswith("CALCULATE|"):
         expressao = acao.split("|", 1)[1].strip()
 
@@ -415,22 +733,42 @@ def _processar_comando(comando):
             responder("Não consegui identificar o que aparece na tela.")
             return
 
-        responder(comentar_tela(resultado), personalizar=False)
+        try:
+            comentario = comentar_tela(resultado)
+        except RuntimeError as error:
+            print(f"[Betty] Falha ao comentar a tela: {error}")
+            responder(
+                finalizar_resposta(
+                    "Não consegui comentar a tela usando o modelo local."
+                ),
+                personalizar=False,
+            )
+            return
+        responder(comentario, personalizar=False)
 
     elif acao == "UNKNOWN":
-        contexto = "\n".join(
-            f"Usuário: {mensagem}"
-            for mensagem in history[-10:]
-        )
-
-        resposta = conversar(comando, contexto)
+        try:
+            resposta = conversar(comando, contexto)
+        except RuntimeError as error:
+            print(f"[Betty] Falha na conversa local: {error}")
+            responder(
+                finalizar_resposta(
+                    "Não consegui responder agora porque o modelo local não está disponível."
+                ),
+                personalizar=False,
+            )
+            return
 
         print(f"[Betty] {resposta}")
+        _append_history("Betty", resposta)
         speak(resposta)
 
 
 def processar_comando(comando):
+    global _active_user_thread_id
     task_in_progress.set()
+    previous_user_thread_id = _active_user_thread_id
+    _active_user_thread_id = threading.get_ident()
 
     try:
         mensagem_retorno = register_interaction()
@@ -440,6 +778,7 @@ def processar_comando(comando):
 
         _processar_comando(comando)
     finally:
+        _active_user_thread_id = previous_user_thread_id
         task_in_progress.clear()
 
 
@@ -527,6 +866,11 @@ def _announce_reminders(lembretes):
 def run():
     global battery_available
 
+    try:
+        initialize_application_index()
+    except (OSError, RuntimeError, sqlite3.Error) as error:
+        print(f"[Betty] Não foi possível carregar o índice de aplicativos: {error}")
+
     battery_available = has_battery()
     camera_available = has_camera()
 
@@ -610,6 +954,7 @@ def run():
         if voice_listener_thread is not None:
             voice_listener_thread.join(timeout=1)
         text_input_thread.join(timeout=0.2)
+        stop_application_index()
         print("\n[Betty] encerrada. Eu diria")
         
 

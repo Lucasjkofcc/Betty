@@ -1,0 +1,3 @@
+@ECHO OFF
+set "BETTY_INPUT_DEVICE=G06-BT"
+uv run betty
