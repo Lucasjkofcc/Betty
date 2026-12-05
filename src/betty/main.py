@@ -6,69 +6,80 @@ import queue
 import re
 import unicodedata
 import sqlite3
+from .platform import is_android
 
-from .skills import (
-    battery_check,
-    get_battery,
-    has_battery,
-    has_camera,
-    speak,
-    listen_for_command,
-    MicrophoneError,
-    WakeWordConfigurationError,
-    get_time,
-    cpu_info,
-    cpu_check,
-    uptime_info,
-    volume_now,
-    volume_up,
-    volume_down,
-    mute,
-    open_program,
-    open_steam_game,
-    search_web,
-    poweroff,
-    reboot,
-    calcular,
-    ocr,
-    analyze_screen,
-    facial_check,
-    get_temperature,
-    create_reminder,
-    list_today_reminders,
-    list_pending_reminders,
-    complete_reminder,
-    monitor_reminders,
-    pausar_temporario,
-    retomar_temporario,
-    proxima_media,
-    anterior_media,
-    audio_queue,
-    monitor_attention,
-    monitor_mouse_activity,
-    mouse_active_within,
-    monitor_spelling,
-    register_interaction,
-    initialize_application_index,
-    stop_application_index,
-    WhatsAppError,
-    add_contact,
-    remove_contact,
-    resolve_contact,
-    prepare_whatsapp_message,
-    open_whatsapp_url,
-    send_whatsapp_prepared,
-    whatsapp_status,
-    media_status,
-    media_play,
-    media_pause,
-    media_resume,
-    media_next,
-    media_previous,
-)
+if is_android():
+    from .skills import (
+        get_time,
+        create_reminder,
+        list_today_reminders,
+        list_pending_reminders,
+        complete_reminder,
+    )
+else:
+    from .skills import (
+        battery_check,
+        get_battery,
+        has_battery,
+        speak,
+        listen_for_command,
+        MicrophoneError,
+        WakeWordConfigurationError,
+        get_time,
+        cpu_info,
+        cpu_check,
+        uptime_info,
+        volume_now,
+        volume_up,
+        volume_down,
+        mute,
+        open_program,
+        open_steam_game,
+        search_web,
+        poweroff,
+        reboot,
+        calcular,
+        ocr,
+        analyze_screen,
+        facial_check,
+        get_temperature,
+        create_reminder,
+        list_today_reminders,
+        list_pending_reminders,
+        complete_reminder,
+        monitor_reminders,
+        pausar_temporario,
+        retomar_temporario,
+        proxima_media,
+        anterior_media,
+        audio_queue,
+        monitor_attention,
+        monitor_mouse_activity,
+        mouse_active_within,
+        set_facial_check_enabled,
+        monitor_spelling,
+        register_interaction,
+        initialize_application_index,
+        stop_application_index,
+        WhatsAppError,
+        add_contact,
+        remove_contact,
+        resolve_contact,
+        prepare_whatsapp_message,
+        open_whatsapp_url,
+        send_whatsapp_prepared,
+        whatsapp_status,
+        media_status,
+        media_play,
+        media_pause,
+        media_resume,
+        media_next,
+        media_previous,
+    )
 
-# Importamos o is_speaking para sincronização
-from .skills.tts import is_speaking
+# Importamos o is_speaking para sincronização apenas no desktop.
+if not is_android():
+    from .skills.tts import is_speaking
 
 from .qwen import (
     analyze_screen,
@@ -78,6 +89,7 @@ from .qwen import (
     conversar,
     personalizar_resposta,
     finalizar_resposta,
+    set_complaints_enabled,
 )
 
 from .memory import save_memory, get_memory
@@ -100,6 +112,8 @@ pending_critical_action = None
 CRITICAL_CONFIRMATION_SECONDS = 60
 pending_whatsapp_action = None
 WHATSAPP_CONFIRMATION_SECONDS = 60
+session_attention_enabled = True
+session_screen_complaints_enabled = True
 
 
 def _append_history(role, texto):
@@ -149,6 +163,8 @@ def monitor(*, check_battery: bool):
 def monitor_screen():
     while True:
         time.sleep(random.randint(10 * 60, 30 * 60))
+        if not session_screen_complaints_enabled:
+            continue
 
         screen_task_in_progress.set()
         try:
@@ -284,6 +300,97 @@ def _handle_pending_whatsapp_action(comando):
     return False
 
 
+def _normalize_feature_command(comando):
+    normalized = unicodedata.normalize("NFD", comando.casefold().strip())
+    normalized = normalized.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", normalized).strip(" \t.,!?;:")
+
+
+def _handle_session_feature_command(comando):
+    global session_attention_enabled, session_screen_complaints_enabled
+
+    normalized = _normalize_feature_command(comando)
+    disable_marker = re.search(
+        r"\b(?:desativ(?:a|ar|e)|desliga|pare|para|off|desabilit(?:a|ar|e)|"
+        r"não (?:faça|faca|reclame)|nao (?:faca|reclame)|stop|disable)\b",
+        normalized,
+    )
+    enable_marker = re.search(
+        r"\b(?:reativ(?:a|ar|e)|ativ(?:a|ar|e)|liga|habilit(?:a|ar|e)|"
+        r"on|start|enable)\b",
+        normalized,
+    )
+    if not disable_marker and not enable_marker:
+        return False
+
+    enabling = bool(enable_marker) and not bool(disable_marker)
+
+    if re.search(
+        r"(?:face\s*check|facial(?:\s*check)?|deteccao\s+facial|"
+        r"reconhecimento\s+facial|biometria\s+facial|camera\s+facial)",
+        normalized,
+    ):
+        set_facial_check_enabled(enabling)
+        responder(
+            finalizar_resposta(
+                "Detecção facial ativada." if enabling
+                else "Detecção facial desativada."
+            ),
+            personalizar=False,
+        )
+        return True
+
+    if re.search(
+        r"(?:reclama(?:cao|coes)?|comentarios?|complaints?|screen\s+comments?)."
+        r"{0,30}(?:tela|janela|screen)|"
+        r"(?:tela|janela|screen).{0,30}"
+        r"(?:reclama(?:cao|coes)?|comentarios?|complaints?|screen\s+comments?)",
+        normalized,
+    ):
+        session_screen_complaints_enabled = enabling
+        responder(
+            finalizar_resposta(
+                "Comentários periódicos da tela ativados." if enabling
+                else "Comentários periódicos da tela desativados nesta sessão."
+            ),
+            personalizar=False,
+        )
+        return True
+
+    if re.search(
+        r"(?:reclama(?:cao|coes)?|reclam(?:ar|ando)|comentarios?).{0,30}"
+        r"(?:tempo\s+em\s+tempo|periodic(?:a|o)|de\s+vez\s+em\s+quando|"
+        r"eventualmente|de\s+tempo\s+em\s+tempo|intervalos?|periodicamente)",
+        normalized,
+    ):
+        session_attention_enabled = enabling
+        responder(
+            finalizar_resposta(
+                "Reclamações periódicas ativadas." if enabling
+                else "Reclamações periódicas desativadas nesta sessão."
+            ),
+            personalizar=False,
+        )
+        return True
+
+    if re.search(
+        r"\b(?:reclama(?:cao|coes)?|reclamacoes|reclamacao|complaints?|"
+        r"nagging)\b",
+        normalized,
+    ):
+        set_complaints_enabled(enabling)
+        responder(
+            finalizar_resposta(
+                "Reclamações ativadas." if enabling
+                else "Reclamações desativadas nesta sessão."
+            ),
+            personalizar=False,
+        )
+        return True
+
+    return False
+
+
 def _processar_comando(comando):
     global modo_voz, pending_critical_action, pending_whatsapp_action
 
@@ -293,6 +400,81 @@ def _processar_comando(comando):
     if _handle_pending_critical_action(comando):
         return
     if _handle_pending_whatsapp_action(comando):
+        return
+    if _handle_session_feature_command(comando):
+        return
+
+    normalized_sync = _normalize_feature_command(comando)
+    if normalized_sync in {
+        "status sync",
+        "estado sync",
+        "estado da sincronizacao",
+        "estado da sincronização",
+    }:
+        try:
+            from .sync_service import get_sync
+            client, engine = get_sync()
+            status = engine.status()
+            account = "conectada" if client and client.is_connected() else "desconectada"
+            responder(
+                f"Conta {account}; dispositivo {status['device_id']}; "
+                f"{status['pending']} operação(ões) pendente(s).",
+                personalizar=False,
+            )
+        except Exception as error:
+            responder(f"Não consegui consultar a sincronização: {error}", personalizar=False)
+        return
+
+    if normalized_sync in {
+        "sync",
+        "sincronizar",
+        "sincronizar agora",
+        "sincronizacao agora",
+        "sincronização agora",
+    }:
+        try:
+            from .sync_service import get_sync
+            client, engine = get_sync()
+            if not client or not client.is_connected():
+                responder("Faça login na conta antes de sincronizar.", personalizar=False)
+                return
+            result = engine.synchronize({})
+            responder(
+                f"Sincronização concluída: {result['sent']} enviadas "
+                f"e {result['received']} recebidas.",
+                personalizar=False,
+            )
+        except Exception as error:
+            responder(f"A sincronização continua disponível offline: {error}", personalizar=False)
+        return
+
+    if normalized_sync in {"logout", "sair da conta", "desconectar conta"}:
+        try:
+            from .sync_service import get_sync
+            client, _ = get_sync()
+            if client:
+                client.disconnect()
+            responder("Conta desconectada.", personalizar=False)
+        except Exception as error:
+            responder(f"Não consegui desconectar a conta: {error}", personalizar=False)
+        return
+
+    if normalized_sync.startswith("login ") or normalized_sync.startswith("cadastro "):
+        parts = comando.strip().split()
+        if len(parts) != 3:
+            responder("Use: login email senha ou cadastro email senha.", personalizar=False)
+            return
+        try:
+            from .supabase import SupabaseClient
+            client = SupabaseClient()
+            if normalized_sync.startswith("cadastro"):
+                client.sign_up(parts[1], parts[2])
+                responder("Cadastro solicitado; confirme o e-mail se necessário.", personalizar=False)
+            else:
+                client.sign_in(parts[1], parts[2])
+                responder("Login concluído.", personalizar=False)
+        except Exception as error:
+            responder(f"Falha de conta: {error}", personalizar=False)
         return
 
     if comando.lower().strip() == "voz":
@@ -866,27 +1048,28 @@ def _announce_reminders(lembretes):
 def run():
     global battery_available
 
+    if is_android():
+        from .android import run_android
+        run_android()
+        return
+
     try:
         initialize_application_index()
     except (OSError, RuntimeError, sqlite3.Error) as error:
         print(f"[Betty] Não foi possível carregar o índice de aplicativos: {error}")
 
     battery_available = has_battery()
-    camera_available = has_camera()
 
     if battery_available:
         print("[Betty] Bateria detectada; monitoramento ativado.")
     else:
         print("[Betty] Bateria não detectada; funções de bateria desativadas.")
 
-    if camera_available:
-        facial_check_thread = threading.Thread(
-            target=facial_check,
-            daemon=True,
-        )
-        facial_check_thread.start()
-    else:
-        print("[Betty] Câmera não detectada; detecção facial desativada.")
+    facial_check_thread = threading.Thread(
+        target=facial_check,
+        daemon=True,
+    )
+    facial_check_thread.start()
 
     monitor_thread = threading.Thread(
         target=monitor,
@@ -918,6 +1101,7 @@ def run():
                 or audio_queue.unfinished_tasks > 0
             ),
             mouse_active_within,
+            lambda: session_attention_enabled,
         ),
         daemon=True,
     )

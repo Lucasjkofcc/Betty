@@ -1,7 +1,10 @@
 import ast
 from datetime import datetime
 import httpx
-import ollama
+try:
+    import ollama
+except ImportError:
+    ollama = None
 import os
 import random
 import re
@@ -37,6 +40,7 @@ _ollama_client = None
 _client_lock = threading.Lock()
 _complaint_lock = threading.Lock()
 _last_complaint = None
+_complaints_enabled = True
 
 personalidade = Path(__file__).with_name("personalidade.txt").read_text(
     encoding="utf-8"
@@ -172,6 +176,12 @@ _ALL_COMPLAINTS = (
 _VALUE_MARKER = re.compile(r"BETTYVALOR[A-Z]+BETTY")
 
 
+def set_complaints_enabled(enabled):
+    global _complaints_enabled
+    with _complaint_lock:
+        _complaints_enabled = bool(enabled)
+
+
 def analyze_screen():
     from .skills.tela import analyze_screen as analyze
 
@@ -190,7 +200,11 @@ def _call_qwen(system_prompt, user_prompt, *, temperature=0.2, max_tokens=256):
             options={"temperature": temperature, "num_predict": max_tokens},
             keep_alive="5m",
         )
-    except ollama.ResponseError as error:
+    except getattr(ollama, "ResponseError", RuntimeError) as error:
+        if ollama is None:
+            raise RuntimeError(
+                "O cliente Ollama não está instalado nesta instalação."
+            ) from error
         if error.status_code == 404:
             raise RuntimeError(
                 f"O modelo local {MODEL} não está instalado no Ollama."
@@ -213,8 +227,19 @@ def _get_ollama_client():
         return _ollama_client
     with _client_lock:
         if _ollama_client is None:
+            if ollama is None:
+                raise RuntimeError(
+                    "O cliente Ollama não está instalado nesta instalação."
+                )
             try:
-                _ollama_client = ollama.Client(timeout=MODEL_TIMEOUT_SECONDS)
+                host = os.environ.get("BETTY_OLLAMA_HOST")
+                if host:
+                    _ollama_client = ollama.Client(
+                        host=host,
+                        timeout=MODEL_TIMEOUT_SECONDS,
+                    )
+                else:
+                    _ollama_client = ollama.Client(timeout=MODEL_TIMEOUT_SECONDS)
             except (ValueError, httpx.HTTPError) as error:
                 raise RuntimeError(
                     f"Não foi possível inicializar o cliente do Ollama local: {error}"
@@ -461,6 +486,8 @@ def _is_objective_or_sensitive(texto, context):
 def garantir_reclamacao(texto, context=""):
     global _last_complaint
     if not texto or _is_objective_or_sensitive(texto, context):
+        return texto
+    if not _complaints_enabled:
         return texto
 
     lowered_text = texto.casefold()

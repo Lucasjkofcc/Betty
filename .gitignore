@@ -11,3 +11,5 @@ wheels/
 
 # Personal agenda data
 agenda.json
+
+.env

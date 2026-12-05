@@ -16,8 +16,27 @@ MODEL_PATH = (
 RESOLUCAO = (320, 240)
 INTERVALO = 0.2  # Cerca de 5 detecções por segundo
 
-# Estado compartilhado: pode ser alterado por outro módulo.
+# Estado compartilhado: desativar aguarda a liberação da câmera pelo worker.
 mostrar_deteccao = threading.Event()
+_facial_check_condition = threading.Condition()
+_facial_check_enabled = True
+_facial_check_active_count = 0
+
+
+def set_facial_check_enabled(enabled):
+    global _facial_check_enabled
+
+    with _facial_check_condition:
+        _facial_check_enabled = bool(enabled)
+        _facial_check_condition.notify_all()
+
+        while not _facial_check_enabled and _facial_check_active_count:
+            _facial_check_condition.wait()
+
+
+def _is_facial_check_enabled() -> bool:
+    with _facial_check_condition:
+        return _facial_check_enabled
 
 
 def pausar_e_bloquear():
@@ -56,6 +75,13 @@ def pausar_e_bloquear():
 
 
 def has_camera() -> bool:
+    global _facial_check_active_count
+
+    with _facial_check_condition:
+        if not _facial_check_enabled:
+            return False
+        _facial_check_active_count += 1
+
     cap = None
     try:
         cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
@@ -67,85 +93,116 @@ def has_camera() -> bool:
     finally:
         if cap is not None:
             cap.release()
+        with _facial_check_condition:
+            _facial_check_active_count -= 1
+            _facial_check_condition.notify_all()
 
 
 def facial_check():
+    global _facial_check_active_count
+
     tempo_delay = 20
     ultimo_rosto = time.monotonic()
     bloqueado = False
 
-    detector = cv2.FaceDetectorYN.create(
-        model=str(MODEL_PATH),
-        config="",
-        input_size=RESOLUCAO,
-        score_threshold=0.6,
-        nms_threshold=0.3,
-        top_k=500,
-    )
+    while True:
+        with _facial_check_condition:
+            while not _facial_check_enabled:
+                _facial_check_condition.wait()
+            _facial_check_active_count += 1
 
-    cap = cv2.VideoCapture(0)
+        cap = None
+        janela_aberta = False
 
-    if not cap.isOpened():
-        cap.release()
-        print("[Betty] Câmera indisponível; detecção facial desativada.")
-        return
+        try:
+            cap = cv2.VideoCapture(0)
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, RESOLUCAO[0])
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, RESOLUCAO[1])
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if not cap.isOpened():
+                print("[Betty] Câmera indisponível; detecção facial desativada.")
+                return
 
-    try:
-        while True:
-            inicio = time.monotonic()
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, RESOLUCAO[0])
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, RESOLUCAO[1])
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-            ret, frame = cap.read()
-
-            if not ret:
-                time.sleep(0.2)
+            if not _is_facial_check_enabled():
                 continue
 
-            if frame.shape[1::-1] != RESOLUCAO:
-                frame = cv2.resize(frame, RESOLUCAO)
+            detector = cv2.FaceDetectorYN.create(
+                model=str(MODEL_PATH),
+                config="",
+                input_size=RESOLUCAO,
+                score_threshold=0.6,
+                nms_threshold=0.3,
+                top_k=500,
+            )
 
-            _, faces = detector.detect(frame)
+            if not _is_facial_check_enabled():
+                continue
 
-            tem_rosto = faces is not None and len(faces) > 0
+            while _is_facial_check_enabled():
+                inicio = time.monotonic()
 
-            if tem_rosto:
-                ultimo_rosto = time.monotonic()
-                bloqueado = False
+                ret, frame = cap.read()
+                if not _is_facial_check_enabled():
+                    break
 
-            elif time.monotonic() - ultimo_rosto >= tempo_delay and not bloqueado:
-                pausar_e_bloquear()
-                bloqueado = True
+                if not ret:
+                    time.sleep(0.2)
+                    continue
 
-            # Desenha os retângulos somente quando solicitado.
-            if mostrar_deteccao.is_set():
+                if frame.shape[1::-1] != RESOLUCAO:
+                    frame = cv2.resize(frame, RESOLUCAO)
+
+                _, faces = detector.detect(frame)
+
+                tem_rosto = faces is not None and len(faces) > 0
+
                 if tem_rosto:
-                    for face in faces:
-                        x, y, w, h = map(int, face[:4])
-                        cv2.rectangle(
-                            frame,
-                            (x, y),
-                            (x + w, y + h),
-                            (0, 255, 0),
-                            2,
-                        )
+                    ultimo_rosto = time.monotonic()
+                    bloqueado = False
 
-                cv2.imshow("Deteccao facial", frame)
+                elif time.monotonic() - ultimo_rosto >= tempo_delay and not bloqueado:
+                    pausar_e_bloquear()
+                    bloqueado = True
 
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    mostrar_deteccao.clear()
-                    cv2.destroyAllWindows()
+                if mostrar_deteccao.is_set():
+                    if tem_rosto:
+                        for face in faces:
+                            x, y, w, h = map(int, face[:4])
+                            cv2.rectangle(
+                                frame,
+                                (x, y),
+                                (x + w, y + h),
+                                (0, 255, 0),
+                                2,
+                            )
 
-            restante = INTERVALO - (time.monotonic() - inicio)
+                    cv2.imshow("Deteccao facial", frame)
+                    janela_aberta = True
 
-            if restante > 0:
-                time.sleep(restante)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        mostrar_deteccao.clear()
+                        cv2.destroyAllWindows()
+                        janela_aberta = False
 
-    finally:
-        cap.release()
-        cv2.destroyAllWindows()
+                restante = INTERVALO - (time.monotonic() - inicio)
+
+                if restante > 0:
+                    time.sleep(restante)
+
+        finally:
+            if cap is not None:
+                cap.release()
+            if janela_aberta:
+                cv2.destroyAllWindows()
+
+            with _facial_check_condition:
+                _facial_check_active_count -= 1
+                _facial_check_condition.notify_all()
+
+            ultimo_rosto = time.monotonic()
+            bloqueado = False
 
 
 if __name__ == "__main__":

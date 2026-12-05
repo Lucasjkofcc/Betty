@@ -10,14 +10,73 @@ class CriticalActionConfirmationTests(unittest.TestCase):
         self.previous_history = main.history[:]
         self.previous_pending_action = main.pending_critical_action
         self.previous_voice_mode = main.modo_voz
+        self.previous_attention_enabled = main.session_attention_enabled
+        self.previous_screen_enabled = main.session_screen_complaints_enabled
         main.history.clear()
         main.pending_critical_action = None
         main.modo_voz = False
+        main.session_attention_enabled = True
+        main.session_screen_complaints_enabled = True
+        main.set_complaints_enabled(True)
+        main.set_facial_check_enabled(True)
 
     def tearDown(self):
         main.history[:] = self.previous_history
         main.pending_critical_action = self.previous_pending_action
         main.modo_voz = self.previous_voice_mode
+        main.session_attention_enabled = self.previous_attention_enabled
+        main.session_screen_complaints_enabled = self.previous_screen_enabled
+        main.set_complaints_enabled(True)
+        main.set_facial_check_enabled(True)
+
+    def test_session_feature_commands_disable_each_feature_independently(self):
+        with (
+            patch.object(main, "set_facial_check_enabled") as facial,
+            patch.object(main, "set_complaints_enabled") as complaints,
+            patch.object(main, "responder"),
+            patch.object(main, "classify") as classify,
+        ):
+            main._processar_comando("desativar face check")
+            facial.assert_called_once_with(False)
+            self.assertTrue(main.session_attention_enabled)
+
+            main._processar_comando("desativa reclamações")
+            complaints.assert_called_once_with(False)
+
+            main._processar_comando("desativa reclamação de tempo em tempo")
+            self.assertFalse(main.session_attention_enabled)
+
+            main._processar_comando("desativa reclamar da tela nessa sessão")
+            self.assertFalse(main.session_screen_complaints_enabled)
+
+        classify.assert_not_called()
+
+    def test_feature_commands_accept_natural_and_english_variations(self):
+        cases = (
+            ("face check off", False, "facial"),
+            ("pode ativar o reconhecimento facial", True, "facial"),
+            ("stop complaints", False, "complaints"),
+            ("complaints on", True, "complaints"),
+            ("pare de reclamar da tela por favor", False, "screen"),
+            ("reativa os comentários periódicos", True, "attention"),
+            ("desabilita reclamações de vez em quando", False, "attention"),
+        )
+
+        with (
+            patch.object(main, "set_facial_check_enabled") as facial,
+            patch.object(main, "set_complaints_enabled") as complaints,
+            patch.object(main, "responder"),
+            patch.object(main, "classify") as classify,
+        ):
+            for text, enabled, feature in cases:
+                with self.subTest(text=text):
+                    main._processar_comando(text)
+                    if feature == "facial":
+                        facial.assert_called_with(enabled)
+                    elif feature == "complaints":
+                        complaints.assert_called_with(enabled)
+
+        classify.assert_not_called()
 
     def test_poweroff_requires_explicit_confirmation(self):
         with (

@@ -74,6 +74,22 @@ def add_contact(name: str, phone: str) -> dict:
         contacts = _read_contacts()
         contacts[name] = digits
         _write_contacts(contacts)
+    try:
+        from ..sync_service import enqueue_upsert
+        enqueue_upsert(
+            "betty_contacts",
+            name,
+            {
+                "id": name,
+                "name": name,
+                "phone": digits,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "origin_device_id": "",
+                "deleted_at": None,
+            },
+        )
+    except (OSError, RuntimeError, ValueError):
+        pass
     return {"name": name, "phone": digits}
 
 
@@ -85,6 +101,12 @@ def remove_contact(name: str) -> bool:
             return False
         contacts.pop(matches[0]["name"], None)
         _write_contacts(contacts)
+        removed_name = matches[0]["name"]
+        try:
+            from ..sync_service import enqueue_delete
+            enqueue_delete("betty_contacts", removed_name)
+        except (OSError, RuntimeError, ValueError):
+            pass
         return True
 
 

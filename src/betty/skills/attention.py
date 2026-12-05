@@ -343,13 +343,14 @@ def check_uptime_attention(uptime_seconds: float) -> str | None:
 def monitor_attention(
     is_busy: Callable[[], bool],
     is_mouse_active: Callable[[], bool],
+    is_enabled: Callable[[], bool] | None = None,
 ) -> None:
     from .system import get_uptime_seconds
     from .tts import speak
 
     while True:
         message = None
-        if not is_busy():
+        if (is_enabled is None or is_enabled()) and not is_busy():
             message = check_attention()
             if message is None:
                 message = check_night_attention(

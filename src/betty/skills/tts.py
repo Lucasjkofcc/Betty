@@ -5,6 +5,8 @@ import threading
 import subprocess
 import tempfile
 import os
+from collections.abc import Iterable, Iterator
+from itertools import chain
 
 import numpy as np
 import soundfile as sf
@@ -53,20 +55,38 @@ def silence(seconds: float) -> np.ndarray:
     return np.zeros(frames, dtype=np.float32)
 
 
-def generate_audio(text: str) -> np.ndarray:
-    """Gera áudio com Kokoro em português brasileiro."""
-    parts = []
+def generate_audio_chunks(text: str) -> Iterator[np.ndarray]:
+    """Gera os trechos de áudio do Kokoro, mantendo pausas entre frases."""
+    pauses = {
+        ",": 0.15,
+        ".": 0.45,
+        "!": 0.50,
+        "?": 0.50,
+        "...": 0.80,
+        "…": 0.80,
+    }
 
-    for _, _, audio in pipeline(text, voice=VOICE, speed=1):
+    for graphemes, _, audio in pipeline(text, voice=VOICE, speed=1):
         if hasattr(audio, "cpu"):
             audio = audio.cpu().numpy()
 
-        parts.append(np.asarray(audio, dtype=np.float32).reshape(-1))
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if not audio.size:
+            continue
 
-    if not parts:
-        return np.array([], dtype=np.float32)
+        yield audio
 
-    return np.concatenate(parts)
+        punctuation = next(
+            (
+                mark
+                for mark in ("...", "…", ",", ".", "!", "?")
+                if graphemes.endswith(mark)
+            ),
+            "",
+        )
+        pause = pauses.get(punctuation, 0.0)
+        if pause:
+            yield silence(pause)
 
 
 def play_audio(file_path: str):
@@ -85,6 +105,48 @@ def play_audio(file_path: str):
     else:
         subprocess.run(["aplay", "-q", file_path], check=True)
 
+
+def play_audio_stream(audio_chunks: Iterable[np.ndarray]) -> None:
+    """Reproduz áudio PCM no Linux enquanto os próximos trechos são gerados."""
+    command = [
+        "aplay",
+        "-q",
+        "-t",
+        "raw",
+        "-f",
+        "S16_LE",
+        "-c",
+        "1",
+        "-r",
+        str(SAMPLE_RATE),
+        "-",
+    ]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE)
+    if process.stdin is None:
+        raise RuntimeError("Não foi possível abrir o fluxo de áudio do aplay.")
+
+    stream = process.stdin
+    try:
+        for audio in audio_chunks:
+            pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
+            stream.write(pcm.tobytes())
+        stream.close()
+        return_code = process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+        if not stream.closed:
+            try:
+                stream.close()
+            except BrokenPipeError:
+                pass
+        process.wait()
+        raise
+
+    if return_code:
+        raise subprocess.CalledProcessError(return_code, command)
+
+
 def audio_worker():
     while True:
         item = audio_queue.get()
@@ -96,74 +158,49 @@ def audio_worker():
             text, output_path = item
 
             chunks = split_sentences(text)
-            audio_parts = []
-
-            pauses = {
-                ",": 0.15,
-                ".": 0.45,
-                "!": 0.50,
-                "?": 0.50,
-                "...": 0.80,
-                "…": 0.80,
-            }
-
-            # Primeiro, gera TODO o áudio sem interromper a música.
-            for chunk in chunks:
-                audio = generate_audio(chunk)
-
-                if audio.size == 0:
-                    continue
-
-                audio_parts.append(audio)
-
-                punctuation = next(
-                    (
-                        mark
-                        for mark in ("...", "…", ",", ".", "!", "?")
-                        if chunk.endswith(mark)
-                    ),
-                    "",
-                )
-
-                pause = pauses.get(punctuation, 0.0)
-
-                if pause:
-                    audio_parts.append(silence(pause))
-
-            if not audio_parts:
+            if not chunks:
                 continue
 
-            final_audio = np.concatenate(audio_parts)
+            audio_chunks = generate_audio_chunks("\n".join(chunks))
+            first_audio = next(audio_chunks, None)
+            if first_audio is None:
+                continue
 
-            # Prepara o WAV antes de pausar qualquer música.
-            with tempfile.NamedTemporaryFile(
-                suffix=".wav",
-                delete=False,
-            ) as temp:
-                temp_path = temp.name
+            if sys.platform.startswith("win"):
+                audio_parts = [first_audio, *audio_chunks]
+                final_audio = np.concatenate(audio_parts)
 
-            try:
-                sf.write(
-                    temp_path,
-                    final_audio,
-                    SAMPLE_RATE,
-                    subtype="PCM_16",
-                )
-
-                # Só agora a Betty está pronta para falar.
-                pausar_temporario()
-                is_speaking.set()
+                with tempfile.NamedTemporaryFile(
+                    suffix=".wav",
+                    delete=False,
+                ) as temp:
+                    temp_path = temp.name
 
                 try:
-                    play_audio(temp_path)
+                    sf.write(
+                        temp_path,
+                        final_audio,
+                        SAMPLE_RATE,
+                        subtype="PCM_16",
+                    )
+                    pausar_temporario()
+                    is_speaking.set()
+                    try:
+                        play_audio(temp_path)
+                    finally:
+                        retomar_temporario()
+                        is_speaking.clear()
                 finally:
-                    # Retoma somente depois que a fala terminar.
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+            else:
+                pausar_temporario()
+                is_speaking.set()
+                try:
+                    play_audio_stream(chain((first_audio,), audio_chunks))
+                finally:
                     retomar_temporario()
                     is_speaking.clear()
-
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
 
         except Exception as e:
             print(f"Error in audio worker: {e}")

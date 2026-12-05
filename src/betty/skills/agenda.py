@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import threading
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,12 +31,12 @@ def _read_reminders() -> list[dict]:
     if not isinstance(reminders, list):
         raise ValueError("O arquivo da agenda precisa conter uma lista.")
 
+    migrated = False
     for reminder in reminders:
         if not isinstance(reminder, dict):
             raise ValueError("A agenda contém um lembrete inválido.")
         if (
-            not isinstance(reminder.get("id"), int)
-            or not isinstance(reminder.get("title"), str)
+            not isinstance(reminder.get("title"), str)
             or not isinstance(reminder.get("due_at"), str)
             or not isinstance(reminder.get("recurrence"), str)
             or reminder.get("recurrence") not in RECURRENCES
@@ -44,11 +45,28 @@ def _read_reminders() -> list[dict]:
             or "notified_at" not in reminder
         ):
             raise ValueError("A agenda contém um lembrete inválido.")
+        if not isinstance(reminder.get("id"), (int, str)):
+            raise ValueError("A agenda contém um lembrete inválido.")
+        if isinstance(reminder["id"], int) and "uuid" not in reminder:
+            reminder["uuid"] = str(uuid.uuid4())
+            reminder["legacy_id"] = reminder["id"]
+            migrated = True
+        elif isinstance(reminder["id"], str) and "uuid" not in reminder:
+            reminder["uuid"] = reminder["id"]
+            migrated = True
+        reminder.setdefault("uuid", str(uuid.uuid4()))
+        reminder.setdefault("legacy_id", reminder["id"] if isinstance(reminder["id"], int) else None)
+        reminder.setdefault("updated_at", datetime.now().astimezone().isoformat())
+        reminder.setdefault("origin_device_id", "")
+        reminder.setdefault("deleted_at", None)
         datetime.fromisoformat(reminder["due_at"])
         if reminder.get("notified_at") is not None:
             if not isinstance(reminder["notified_at"], str):
                 raise ValueError("A agenda contém um lembrete inválido.")
             datetime.fromisoformat(reminder["notified_at"])
+
+    if migrated:
+        _write_reminders(reminders)
 
     return reminders
 
@@ -75,6 +93,31 @@ def _write_reminders(reminders: list[dict]) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
+def _enqueue_reminder(reminder: dict, *, deleted: bool = False) -> None:
+    try:
+        from ..sync_service import enqueue_delete, enqueue_upsert
+        if deleted:
+            enqueue_delete("betty_agenda", str(reminder["uuid"]))
+            return
+        due_at = reminder["due_at"]
+        notified_at = reminder.get("notified_at")
+        record = {
+            "id": str(reminder["uuid"]),
+            "legacy_id": reminder.get("legacy_id"),
+            "title": reminder["title"],
+            "due_at": due_at,
+            "recurrence": reminder["recurrence"],
+            "status": reminder["status"],
+            "notified_at": notified_at,
+            "updated_at": reminder["updated_at"],
+            "origin_device_id": reminder.get("origin_device_id", ""),
+            "deleted_at": reminder.get("deleted_at"),
+        }
+        enqueue_upsert("betty_agenda", str(reminder["uuid"]), record)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
 def create_reminder(
     due_at: str,
     recurrence: str,
@@ -98,16 +141,28 @@ def create_reminder(
 
     with _lock:
         reminders = _read_reminders()
+        legacy_ids = [
+            item["legacy_id"]
+            for item in reminders
+            if isinstance(item.get("legacy_id"), int)
+        ]
         reminder = {
-            "id": max((item["id"] for item in reminders), default=0) + 1,
+            "id": str(uuid.uuid4()),
+            "legacy_id": max(legacy_ids, default=0) + 1,
+            "uuid": str(uuid.uuid4()),
             "title": title.strip(),
             "due_at": due.isoformat(timespec="minutes"),
             "recurrence": recurrence,
             "status": "pending",
             "notified_at": None,
+            "updated_at": datetime.now().astimezone().isoformat(),
+            "origin_device_id": "",
+            "deleted_at": None,
         }
+        reminder["id"] = reminder["uuid"]
         reminders.append(reminder)
         _write_reminders(reminders)
+    _enqueue_reminder(reminder)
     return reminder.copy()
 
 
@@ -146,13 +201,26 @@ def list_today_reminders(*, now: datetime | None = None) -> list[dict]:
     )
 
 
-def complete_reminder(reminder_id: int) -> bool:
+def _matches_reminder_id(reminder: dict, reminder_id: int | str) -> bool:
+    if isinstance(reminder_id, int):
+        return reminder.get("legacy_id") == reminder_id or reminder.get("id") == reminder_id
+    identifier = str(reminder_id).strip()
+    return (
+        reminder.get("id") == identifier
+        or reminder.get("uuid") == identifier
+        or str(reminder.get("legacy_id")) == identifier
+    )
+
+
+def complete_reminder(reminder_id: int | str) -> bool:
     with _lock:
         reminders = _read_reminders()
         for reminder in reminders:
-            if reminder["id"] == reminder_id and reminder["status"] == "pending":
+            if _matches_reminder_id(reminder, reminder_id) and reminder["status"] == "pending":
                 reminder["status"] = "done"
+                reminder["updated_at"] = datetime.now().astimezone().isoformat()
                 _write_reminders(reminders)
+                _enqueue_reminder(reminder)
                 return True
     return False
 
@@ -170,7 +238,7 @@ def due_reminders(*, now: datetime | None = None) -> list[dict]:
 
 
 def mark_reminder_notified(
-    reminder_id: int,
+    reminder_id: int | str,
     due_at: str,
     *,
     now: datetime | None = None,
@@ -179,7 +247,7 @@ def mark_reminder_notified(
         reminders = _read_reminders()
         for reminder in reminders:
             if (
-                reminder["id"] != reminder_id
+                not _matches_reminder_id(reminder, reminder_id)
                 or reminder["status"] != "pending"
                 or reminder["due_at"] != due_at
             ):
@@ -197,7 +265,9 @@ def mark_reminder_notified(
                 missed_occurrences = (current_time - previous_due) // interval + 1
                 next_due = previous_due + interval * missed_occurrences
                 reminder["due_at"] = next_due.isoformat(timespec="minutes")
+            reminder["updated_at"] = datetime.now().astimezone().isoformat()
             _write_reminders(reminders)
+            _enqueue_reminder(reminder)
             return
 
 

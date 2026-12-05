@@ -161,6 +161,17 @@ class QwenTests(unittest.TestCase):
         with patch.object(qwen, "COMPLAINT_RATE", 0.0):
             self.assertEqual(text, qwen.garantir_reclamacao(text))
 
+    def test_complaints_can_be_disabled_for_the_session(self):
+        text = "Resolvi a tarefa solicitada com todo o cuidado necessário."
+        qwen.set_complaints_enabled(False)
+        try:
+            with patch.object(qwen, "COMPLAINT_RATE", 1.0):
+                response = qwen.garantir_reclamacao(text, context="faça esta tarefa")
+        finally:
+            qwen.set_complaints_enabled(True)
+
+        self.assertEqual(text, response)
+
     def test_existing_model_complaint_counts_as_the_last_used(self):
         text = "Resolvi a tarefa solicitada com todo o cuidado necessário."
         complaint = qwen._COMPLAINTS[0]

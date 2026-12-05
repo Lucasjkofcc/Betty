@@ -24,6 +24,7 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 
 - `facial_check()`
   - Detecta rostos com OpenCV
+  - Quando desativado, libera a câmera e suspende o detector até ser reativado
   - Se não houver rosto por 20 segundos, pausa a música antes de bloquear a tela
     (controle do Spotify e comando de mídia no Windows; `playerctl` e `hyprlock` no Linux)
 
@@ -190,6 +191,8 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 
 - `audio_worker()`
   - Thread responsável por tocar a fila de áudio
+  - No Linux, começa a reprodução assim que o primeiro trecho fica pronto e gera
+    os trechos seguintes durante a fala, reduzindo a espera inicial e o uso de memória
 
 
 ```bash
@@ -382,3 +385,46 @@ Depois, a Betty pode receber comandos por teclado ou voz, como:
 ## Observação
 
 Esse projeto é uma continuação indireta do meu outro projeto chamado Jarvis :D
+
+## Supabase e sincronização
+
+Configure as credenciais no `.env` usando os nomes:
+
+```env
+BETTY_SUPABASE_URL=https://<project-ref>.supabase.co
+BETTY_SUPABASE_ANON_KEY=<chave-publishable-ou-anon>
+```
+
+Não use a chave `service_role` no cliente da Betty. A sessão é armazenada
+localmente em `Betty/supabase-session.json` com permissão restrita. Sem
+credenciais ou conexão, o projeto continua operando em modo local.
+
+As migrations do Supabase estão em `supabase/migrations/` e devem ser aplicadas
+pela CLI antes da sincronização. As tabelas privadas usam RLS com `auth.uid()`.
+
+Os dados sincronizados são agenda, memória, contatos opcionais do WhatsApp e
+preferências gerais. Índice de aplicativos, caminhos locais, sessões/cookies,
+cache, mídia, tela e estado de hardware permanecem locais.
+
+A sincronização usa uma fila local persistente e tombstones para exclusões.
+Conflitos preservam a decisão mais recente por `updated_at`; empates são
+registrados como conflitos locais para revisão, sem sobrescrever silenciosamente
+os dados.
+
+## Android / Termux
+
+No Termux ARM64, use Python 3.13 ou superior:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -e .
+betty
+```
+
+O Android inicia uma interface texto que não carrega controles de mouse, TTS,
+STT desktop, D-Bus, indexador de aplicativos ou captura de tela. Configure o
+Ollama remoto ou local por `BETTY_OLLAMA_HOST`, por exemplo:
+
+```env
+BETTY_OLLAMA_HOST=http://192.168.1.20:11434
+```
