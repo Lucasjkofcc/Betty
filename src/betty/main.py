@@ -6,6 +6,7 @@ import queue
 import re
 import unicodedata
 import sqlite3
+import getpass
 from .platform import is_android
 
 if is_android():
@@ -27,7 +28,6 @@ else:
         WakeWordConfigurationError,
         get_time,
         cpu_info,
-        cpu_check,
         uptime_info,
         volume_now,
         volume_up,
@@ -93,6 +93,7 @@ from .qwen import (
 )
 
 from .memory import save_memory, get_memory
+from .reminder_parser import parse_simple_reminder
 
 history = []
 _active_user_thread_id = None
@@ -114,6 +115,7 @@ pending_whatsapp_action = None
 WHATSAPP_CONFIRMATION_SECONDS = 60
 session_attention_enabled = True
 session_screen_complaints_enabled = True
+_resource_monitor = None
 
 
 def _append_history(role, texto):
@@ -150,12 +152,6 @@ def monitor(*, check_battery: bool):
         if bateria:
             print(f"[Betty] {bateria}")
             speak(bateria)
-
-        cpu = cpu_check()
-
-        if cpu:
-            print(f"[Betty] {cpu}")
-            speak(cpu)
 
         time.sleep(40)
 
@@ -395,7 +391,11 @@ def _processar_comando(comando):
     global modo_voz, pending_critical_action, pending_whatsapp_action
 
     contexto = _history_context()
-    _append_history("Usuário", comando)
+    normalized_input = _normalize_feature_command(comando)
+    if normalized_input == "login" or normalized_input.startswith("login ") or normalized_input == "cadastro" or normalized_input.startswith("cadastro "):
+        _append_history("Usuário", normalized_input.split(" ", 1)[0])
+    else:
+        _append_history("Usuário", comando)
 
     if _handle_pending_critical_action(comando):
         return
@@ -405,6 +405,95 @@ def _processar_comando(comando):
         return
 
     normalized_sync = _normalize_feature_command(comando)
+    if normalized_sync in {"ajuda", "help", "comandos"}:
+        responder(
+            "Comandos disponíveis: cadastro, login, logout, status supabase, sync, ajuda; "
+            "recursos, proteção, proteção ativar, proteção desativar, proteção limites.",
+            personalizar=False,
+        )
+        return
+
+    if normalized_sync in {"status supabase", "estado supabase"}:
+        try:
+            from .sync_service import detailed_status
+            status = detailed_status()
+            if not status["configured"]:
+                responder(
+                    "Supabase indisponível: configuração não definida.",
+                    personalizar=False,
+                )
+                return
+            responder(
+                f"Conexão: {status['connection']}; autenticação: "
+                f"{'conectada' if status['authenticated'] else 'desconectada'}; "
+                f"conta: {status['email'] or 'indisponível'}; "
+                f"dispositivo: {status['device_id']}; "
+                f"pendentes: {status['pending']}; "
+                f"última sincronização: {status['last_success'] or 'indisponível'}; "
+                f"último erro: {status['last_error'] or 'nenhum'}.",
+                personalizar=False,
+            )
+        except Exception as error:
+            responder(f"Não foi possível consultar o Supabase: {error}", personalizar=False)
+        return
+
+    if normalized_sync in {"recursos", "uso de recursos"}:
+        try:
+            status = _resource_monitor.status() if '_resource_monitor' in globals() else None
+            if not status:
+                responder("Monitoramento de recursos indisponível.", personalizar=False)
+            elif not status["available"]:
+                responder(status["error"] or "Monitoramento de recursos indisponível.", personalizar=False)
+            else:
+                last = status["last"]
+                responder(
+                    "Sistema: "
+                    f"CPU {last.get('cpu_global', 'indisponível')}%, "
+                    f"RAM {last.get('ram_global', 'indisponível')}%; "
+                    f"Betty: CPU {last.get('cpu_betty', 'indisponível')}%, "
+                    f"RAM {last.get('ram_betty_percent', 'indisponível')}%.",
+                    personalizar=False,
+                )
+        except Exception as error:
+            responder(f"Não foi possível consultar os recursos: {error}", personalizar=False)
+        return
+
+    if normalized_sync in {"proteção", "protecao", "proteção limites", "protecao limites"}:
+        try:
+            status = _resource_monitor.status() if '_resource_monitor' in globals() else None
+            if not status:
+                responder("Monitoramento de recursos indisponível.", personalizar=False)
+            elif not status["available"]:
+                responder(status["error"] or "Monitoramento de recursos indisponível.", personalizar=False)
+            else:
+                limits = status["limits"]
+                responder(
+                    f"Proteção {'ativada' if status['enabled'] else 'desativada'}; "
+                    f"CPU global {limits['cpu_global']}%; RAM global {limits['ram_global']}%; "
+                    f"RAM da Betty {limits['ram_betty']}%; CPU da Betty {limits['cpu_betty']}%; "
+                    f"duração crítica {status['critical_seconds']} s.",
+                    personalizar=False,
+                )
+        except Exception as error:
+            responder(f"Não foi possível consultar a proteção: {error}", personalizar=False)
+        return
+
+    if normalized_sync in {"proteção ativar", "protecao ativar"}:
+        if '_resource_monitor' in globals():
+            _resource_monitor.set_enabled(True)
+            responder("Proteção automática ativada.", personalizar=False)
+        else:
+            responder("Monitoramento de recursos indisponível.", personalizar=False)
+        return
+
+    if normalized_sync in {"proteção desativar", "protecao desativar"}:
+        if '_resource_monitor' in globals():
+            _resource_monitor.set_enabled(False)
+            responder("Proteção automática desativada; monitoramento continuará ativo.", personalizar=False)
+        else:
+            responder("Monitoramento de recursos indisponível.", personalizar=False)
+        return
+
     if normalized_sync in {
         "status sync",
         "estado sync",
@@ -438,7 +527,8 @@ def _processar_comando(comando):
             if not client or not client.is_connected():
                 responder("Faça login na conta antes de sincronizar.", personalizar=False)
                 return
-            result = engine.synchronize({})
+            from .sync_service import synchronization_collections
+            result = engine.synchronize(synchronization_collections())
             responder(
                 f"Sincronização concluída: {result['sent']} enviadas "
                 f"e {result['received']} recebidas.",
@@ -454,24 +544,35 @@ def _processar_comando(comando):
             client, _ = get_sync()
             if client:
                 client.disconnect()
+            from .sync_service import set_authenticated_client
+            set_authenticated_client(client) if client else None
             responder("Conta desconectada.", personalizar=False)
         except Exception as error:
             responder(f"Não consegui desconectar a conta: {error}", personalizar=False)
         return
 
-    if normalized_sync.startswith("login ") or normalized_sync.startswith("cadastro "):
-        parts = comando.strip().split()
-        if len(parts) != 3:
-            responder("Use: login email senha ou cadastro email senha.", personalizar=False)
+    if normalized_sync == "login" or normalized_sync.startswith("login ") or normalized_sync == "cadastro" or normalized_sync.startswith("cadastro "):
+        parts = comando.strip().split(maxsplit=2)
+        email = parts[1].strip() if len(parts) >= 2 else ""
+        if not email:
+            email = input("E-mail: ").strip()
+        if not email:
+            responder("É necessário informar um e-mail.", personalizar=False)
+            return
+        password = getpass.getpass("Senha: ")
+        if not password:
+            responder("É necessário informar uma senha.", personalizar=False)
             return
         try:
             from .supabase import SupabaseClient
             client = SupabaseClient()
             if normalized_sync.startswith("cadastro"):
-                client.sign_up(parts[1], parts[2])
+                client.sign_up(email, password)
                 responder("Cadastro solicitado; confirme o e-mail se necessário.", personalizar=False)
             else:
-                client.sign_in(parts[1], parts[2])
+                client.sign_in(email, password)
+                from .sync_service import set_authenticated_client
+                set_authenticated_client(client)
                 responder("Login concluído.", personalizar=False)
         except Exception as error:
             responder(f"Falha de conta: {error}", personalizar=False)
@@ -501,17 +602,24 @@ def _processar_comando(comando):
     elif _is_pause_media_command(comando):
         acao = "PAUSE_MEDIA"
     else:
-        try:
-            acao = classify(comando, contexto)
-        except RuntimeError as error:
-            print(f"[Betty] Falha no roteador local: {error}")
-            responder(
-                finalizar_resposta(
-                    "Não consegui acessar o modelo local. Verifique se o Ollama está em execução e se o modelo qwen2.5:3b está instalado."
-                ),
-                personalizar=False,
+        reminder = parse_simple_reminder(comando)
+        if reminder:
+            acao = (
+                f"CREATE_REMINDER|{reminder['due_at']}|"
+                f"{reminder['recurrence']}|{reminder['title']}"
             )
-            return
+        else:
+            try:
+                acao = classify(comando, contexto)
+            except RuntimeError as error:
+                print(f"[Betty] Falha no roteador local: {error}")
+                responder(
+                    finalizar_resposta(
+                        "Não consegui acessar o modelo local. Verifique se o Ollama está em execução e se o modelo qwen2.5:3b está instalado."
+                    ),
+                    personalizar=False,
+                )
+                return
 
     #print(f"[Betty] IA: {acao!r}")
 
@@ -1011,7 +1119,11 @@ def main():
             comando = None
 
     if comando:
-        print(f"[Usuário]: {comando}")
+        normalized = _normalize_feature_command(comando)
+        if normalized.startswith("login ") or normalized.startswith("cadastro "):
+            print(f"[Usuário]: {normalized.split(' ', 1)[0]}")
+        else:
+            print(f"[Usuário]: {comando}")
         processar_comando(comando)
         return
 
@@ -1046,7 +1158,7 @@ def _announce_reminders(lembretes):
 
 
 def run():
-    global battery_available
+    global battery_available, _resource_monitor
 
     if is_android():
         from .android import run_android
@@ -1059,6 +1171,38 @@ def run():
         print(f"[Betty] Não foi possível carregar o índice de aplicativos: {error}")
 
     battery_available = has_battery()
+
+    try:
+        from .sync_service import get_sync
+        sync_client, _ = get_sync()
+        if sync_client and sync_client.recover_session():
+            print("[Betty] Sessão Supabase recuperada.")
+    except Exception as error:
+        print(f"[Betty] Supabase indisponível em modo local: {error}")
+
+    def resource_shutdown(reason: str) -> None:
+        print(f"[Betty] Encerramento seguro solicitado: {reason}")
+        shutdown_requested.set()
+        stop_voice_listener.set()
+        if _resource_monitor:
+            _resource_monitor.stop()
+        try:
+            from .sync_service import stop_auto_sync
+            stop_auto_sync()
+        except Exception as error:
+            print(f"[Betty] Não foi possível parar a sincronização automática: {error}")
+
+    try:
+        from .resource_monitor import ResourceMonitor
+        _resource_monitor = ResourceMonitor(
+            announce=lambda message: speak(message),
+            shutdown=resource_shutdown,
+        )
+        _resource_monitor.start()
+        if not _resource_monitor.available:
+            print(f"[Betty] {_resource_monitor.error}")
+    except Exception as error:
+        print(f"[Betty] Não foi possível iniciar a proteção de recursos: {error}")
 
     if battery_available:
         print("[Betty] Bateria detectada; monitoramento ativado.")
@@ -1129,17 +1273,33 @@ def run():
 
     try:
         while True:
+            if shutdown_requested.is_set():
+                break
             main()
             time.sleep(0.1) # Cpu friendly
 
     except KeyboardInterrupt:
         shutdown_requested.set()
+    finally:
+        shutdown_requested.set()
         stop_voice_listener.set()
         if voice_listener_thread is not None:
             voice_listener_thread.join(timeout=1)
         text_input_thread.join(timeout=0.2)
+        if _resource_monitor:
+            _resource_monitor.stop()
+            if _resource_monitor.thread is not None:
+                _resource_monitor.thread.join(timeout=1)
         stop_application_index()
-        print("\n[Betty] encerrada. Eu diria")
+        try:
+            from .sync_service import shutdown_sync
+            sync_closed = shutdown_sync()
+        except Exception as error:
+            sync_closed = False
+            print(f"[Betty] Não foi possível fechar a sincronização: {error}")
+        if _resource_monitor:
+            _resource_monitor.record_shutdown_result(sync_closed)
+        print("\n[Betty] encerrada com segurança. Eu diria")
         
 
 if __name__ == "__main__":

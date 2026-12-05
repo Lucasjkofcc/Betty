@@ -5,6 +5,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -184,6 +185,41 @@ class SupabaseClient:
 
     def is_connected(self) -> bool:
         return isinstance(self.session, dict) and bool(self.session.get("access_token"))
+
+    def account_email(self) -> str | None:
+        if not isinstance(self.session, dict):
+            return None
+        user = self.session.get("user")
+        if isinstance(user, dict):
+            email = user.get("email")
+            if isinstance(email, str) and email:
+                return email
+        email = self.session.get("email")
+        return email if isinstance(email, str) and email else None
+
+    def user_id(self) -> str | None:
+        if not isinstance(self.session, dict):
+            return None
+        user = self.session.get("user")
+        if isinstance(user, dict):
+            identifier = user.get("id")
+            if isinstance(identifier, str) and identifier:
+                return identifier
+        identifier = self.session.get("user_id")
+        return identifier if isinstance(identifier, str) and identifier else None
+
+    def internet_available(self) -> bool:
+        host = urlparse(self.config.url).hostname
+        if not host:
+            return False
+        try:
+            response = self._http.get(f"{self.config.url}/auth/v1/health", timeout=min(3.0, self.timeout))
+            return response.status_code < 500
+        except httpx.HTTPError:
+            return False
+
+    def close(self) -> None:
+        self._http.close()
 
     def rest_select(
         self,

@@ -1,4 +1,9 @@
-from typing import Any
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
 
 from .supabase import (
     SupabaseClient,
@@ -10,6 +15,91 @@ from .sync import SyncEngine
 
 _client: SupabaseClient | None = None
 _engine: SyncEngine | None = None
+_auto_thread: threading.Thread | None = None
+_sync_lock = threading.Lock()
+_stop_event = threading.Event()
+_internet_state = "desconectado"
+_last_error: str | None = None
+
+
+TABLES = (
+    "betty_memory",
+    "betty_agenda",
+    "betty_contacts",
+    "betty_preferences",
+)
+
+
+def bootstrap_local_queue() -> None:
+    if _engine is None:
+        return
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    memory_path = Path("memory.json")
+    if memory_path.exists():
+        try:
+            memory = json.loads(memory_path.read_text(encoding="utf-8"))
+            if isinstance(memory, dict):
+                for key, value in memory.items():
+                    _engine.enqueue_upsert(
+                        "betty_memory",
+                        str(key),
+                        {"id": str(key), "value": value, "updated_at": now, "deleted_at": None},
+                    )
+        except (OSError, json.JSONDecodeError):
+            pass
+    agenda_path = Path("agenda.json")
+    if agenda_path.exists():
+        try:
+            reminders = json.loads(agenda_path.read_text(encoding="utf-8"))
+            if isinstance(reminders, list):
+                for reminder in reminders:
+                    if not isinstance(reminder, dict):
+                        continue
+                    identifier = str(reminder.get("uuid") or reminder.get("id") or "")
+                    if identifier:
+                        _engine.enqueue_upsert("betty_agenda", identifier, {
+                            "id": identifier,
+                            "legacy_id": reminder.get("legacy_id"),
+                            "title": reminder.get("title"),
+                            "due_at": reminder.get("due_at"),
+                            "recurrence": reminder.get("recurrence"),
+                            "status": reminder.get("status"),
+                            "notified_at": reminder.get("notified_at"),
+                            "updated_at": reminder.get("updated_at") or now,
+                            "deleted_at": reminder.get("deleted_at"),
+                        })
+        except (OSError, json.JSONDecodeError):
+            pass
+    contacts_path = Path("whatsapp_contacts.json")
+    if contacts_path.exists():
+        try:
+            contacts = json.loads(contacts_path.read_text(encoding="utf-8"))
+            if isinstance(contacts, dict):
+                for name, phone in contacts.items():
+                    _engine.enqueue_upsert("betty_contacts", str(name), {
+                        "id": str(name),
+                        "name": str(name),
+                        "phone": str(phone),
+                        "updated_at": now,
+                        "deleted_at": None,
+                    })
+        except (OSError, json.JSONDecodeError):
+            pass
+    preferences_path = Path("preferences.json")
+    if preferences_path.exists():
+        try:
+            preferences = json.loads(preferences_path.read_text(encoding="utf-8"))
+            if isinstance(preferences, dict):
+                for key, value in preferences.items():
+                    _engine.enqueue_upsert("betty_preferences", str(key), {
+                        "id": str(key),
+                        "scope": "global",
+                        "value": value,
+                        "updated_at": now,
+                        "deleted_at": None,
+                    })
+        except (OSError, json.JSONDecodeError):
+            pass
 
 
 def get_sync() -> tuple[SupabaseClient | None, SyncEngine]:
@@ -23,7 +113,216 @@ def get_sync() -> tuple[SupabaseClient | None, SyncEngine]:
     except SupabaseError:
         _client = None
     _engine = SyncEngine(supabase=_client, device_id=identifier)
+    bootstrap_local_queue()
+    start_auto_sync()
     return _client, _engine
+
+
+def set_authenticated_client(client: SupabaseClient) -> None:
+    global _client, _engine
+    _client = client
+    if _engine is None:
+        _engine = SyncEngine(supabase=client, device_id=device_id())
+    else:
+        _engine.supabase = client
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _apply_memory_remote(record: dict[str, Any]) -> None:
+    path = Path("memory.json")
+    try:
+        memory = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        memory = {}
+    if not isinstance(memory, dict):
+        memory = {}
+    identifier = str(record.get("id") or "")
+    if not identifier:
+        return
+    if record.get("deleted_at"):
+        memory.pop(identifier, None)
+    elif "value" in record:
+        memory[identifier] = record["value"]
+    _write_json_atomic(path, memory)
+
+
+def _apply_agenda_remote(record: dict[str, Any]) -> None:
+    path = Path("agenda.json")
+    try:
+        reminders = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    except (OSError, json.JSONDecodeError):
+        reminders = []
+    if not isinstance(reminders, list):
+        reminders = []
+    identifier = str(record.get("id") or "")
+    reminders = [item for item in reminders if isinstance(item, dict) and str(item.get("uuid") or item.get("id")) != identifier]
+    if not record.get("deleted_at"):
+        reminders.append({
+            "id": identifier,
+            "uuid": identifier,
+            "legacy_id": record.get("legacy_id"),
+            "title": record.get("title"),
+            "due_at": record.get("due_at"),
+            "recurrence": record.get("recurrence"),
+            "status": record.get("status"),
+            "notified_at": record.get("notified_at"),
+            "updated_at": record.get("updated_at"),
+            "origin_device_id": record.get("origin_device_id"),
+            "deleted_at": None,
+        })
+    _write_json_atomic(path, reminders)
+
+
+def _apply_contacts_remote(record: dict[str, Any]) -> None:
+    path = Path("whatsapp_contacts.json")
+    try:
+        contacts = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        contacts = {}
+    if not isinstance(contacts, dict):
+        contacts = {}
+    identifier = str(record.get("id") or record.get("name") or "")
+    name = str(record.get("name") or identifier)
+    if record.get("deleted_at"):
+        contacts.pop(name, None)
+    elif isinstance(record.get("phone"), str):
+        contacts[name] = record["phone"]
+    _write_json_atomic(path, contacts)
+
+
+def _apply_preferences_remote(record: dict[str, Any]) -> None:
+    path = Path("preferences.json")
+    try:
+        preferences = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        preferences = {}
+    if not isinstance(preferences, dict):
+        preferences = {}
+    identifier = str(record.get("id") or "")
+    if record.get("deleted_at"):
+        preferences.pop(identifier, None)
+    elif "value" in record:
+        preferences[identifier] = record["value"]
+    _write_json_atomic(path, preferences)
+
+
+def synchronization_collections() -> dict[str, Callable[[dict[str, Any]], None]]:
+    return {
+        "betty_memory": _apply_memory_remote,
+        "betty_agenda": _apply_agenda_remote,
+        "betty_contacts": _apply_contacts_remote,
+        "betty_preferences": _apply_preferences_remote,
+    }
+
+
+def synchronize_now() -> dict[str, int]:
+    global _internet_state, _last_error
+    if not _sync_lock.acquire(blocking=False):
+        return {"sent": 0, "received": 0, "skipped": 1}
+    try:
+        client, engine = get_sync()
+        if client is None or not client.is_connected():
+            _internet_state = "desconectado"
+            return {"sent": 0, "received": 0}
+        _internet_state = "conectado" if client.internet_available() else "offline"
+        if _internet_state != "conectado":
+            return {"sent": 0, "received": 0}
+        try:
+            result = engine.synchronize(synchronization_collections())
+            _last_error = None
+            return result
+        except SupabaseError as error:
+            _last_error = str(error)
+            _internet_state = "erro"
+            return {"sent": 0, "received": 0}
+    finally:
+        _sync_lock.release()
+
+
+def start_auto_sync() -> None:
+    global _auto_thread
+    if _auto_thread is not None and _auto_thread.is_alive():
+        return
+
+    interval = float(os.environ.get("BETTY_SYNC_INTERVAL_SECONDS", "60"))
+    interval = max(5.0, interval)
+
+    def loop() -> None:
+        while not _stop_event.is_set():
+            synchronize_now()
+            _stop_event.wait(interval)
+
+    _auto_thread = threading.Thread(
+        target=loop,
+        name="betty-supabase-sync",
+        daemon=True,
+    )
+    _auto_thread.start()
+
+
+def stop_auto_sync() -> None:
+    _stop_event.set()
+
+
+def shutdown_sync(timeout: float = 5.0) -> bool:
+    global _client, _engine
+    stop_auto_sync()
+    thread = _auto_thread
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=max(0.0, timeout))
+    if thread is not None and thread.is_alive():
+        return False
+    if _engine is not None:
+        _engine.close()
+        _engine = None
+    if _client is not None:
+        _client.close()
+        _client = None
+    return True
+
+
+def detailed_status() -> dict[str, Any]:
+    client, engine = get_sync()
+    status = engine.status()
+    return {
+        "configured": client is not None,
+        "connection": _internet_state,
+        "authenticated": bool(client and client.is_connected()),
+        "email": client.account_email() if client else None,
+        "device_id": status["device_id"],
+        "pending": status["pending"],
+        "last_success": max(
+            (row["last_success"] for row in status["tables"] if row.get("last_success")),
+            default=None,
+        ),
+        "last_error": _last_error,
+        "tables": {
+            table: next(
+                (
+                    {
+                        "cursor": row.get("cursor"),
+                        "initial_done": bool(row.get("initial_done")),
+                        "last_success": row.get("last_success"),
+                        "last_error": row.get("last_error"),
+                    }
+                    for row in status["tables"]
+                    if row["table_name"] == table
+                ),
+                {"state": "indisponível"},
+            )
+            for table in TABLES
+        },
+    }
 
 
 def enqueue_upsert(table_name: str, record_id: str, record: dict[str, Any]) -> None:

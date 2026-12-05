@@ -47,6 +47,7 @@ class SyncEngine:
                     record_id text not null,
                     operation text not null,
                     payload text,
+                    owner_user_id text,
                     attempts integer not null default 0,
                     created_at text not null,
                     updated_at text not null
@@ -69,6 +70,12 @@ class SyncEngine:
                 );
                 """
             )
+            try:
+                self._connection.execute(
+                    "alter table sync_queue add column owner_user_id text"
+                )
+            except sqlite3.OperationalError:
+                pass
             self._connection.commit()
 
     def close(self) -> None:
@@ -89,14 +96,19 @@ class SyncEngine:
         payload.setdefault("updated_at", utc_now())
         payload.setdefault("origin_device_id", self.device_id)
         now = utc_now()
+        owner_user_id = (
+            self.supabase.user_id()
+            if self.supabase is not None and self.supabase.is_connected()
+            else None
+        )
         with self._lock:
             self._connection.execute(
                 """
                 insert or replace into sync_queue
-                    (operation_id, table_name, record_id, operation, payload, attempts, created_at, updated_at)
-                values (?, ?, ?, 'upsert', ?, 0, ?, ?)
+                    (operation_id, table_name, record_id, operation, payload, owner_user_id, attempts, created_at, updated_at)
+                values (?, ?, ?, 'upsert', ?, ?, 0, ?, ?)
                 """,
-                (operation_id, table_name, record_id, json.dumps(payload), now, now),
+                (operation_id, table_name, record_id, json.dumps(payload), owner_user_id, now, now),
             )
             self._connection.execute(
                 """
@@ -116,15 +128,20 @@ class SyncEngine:
             "updated_at": now,
             "origin_device_id": self.device_id,
         }
+        owner_user_id = (
+            self.supabase.user_id()
+            if self.supabase is not None and self.supabase.is_connected()
+            else None
+        )
         with self._lock:
             self._connection.execute(
                 """
                 insert or replace into sync_queue
-                    (operation_id, table_name, record_id, operation, payload, attempts, created_at, updated_at)
-                values (?, ?, ?, 'delete', ?, 0, ?, ?)
+                    (operation_id, table_name, record_id, operation, payload, owner_user_id, attempts, created_at, updated_at)
+                values (?, ?, ?, 'delete', ?, ?, 0, ?, ?)
                 """,
                 (f"{table_name}:{record_id}:delete:{now}", table_name, record_id,
-                 json.dumps(payload), now, now),
+                 json.dumps(payload), owner_user_id, now, now),
             )
             self._connection.execute(
                 "delete from local_records where table_name=? and record_id=?",
@@ -158,6 +175,7 @@ class SyncEngine:
         if self.supabase is None or not self.supabase.is_connected():
             return 0
         sent = 0
+        current_user_id = self.supabase.user_id()
         with self._lock:
             rows = list(
                 self._connection.execute(
@@ -165,6 +183,16 @@ class SyncEngine:
                 )
             )
         for row in rows:
+            owner_user_id = row["owner_user_id"] if "owner_user_id" in row.keys() else None
+            if owner_user_id and current_user_id and owner_user_id != current_user_id:
+                continue
+            if owner_user_id is None and current_user_id:
+                with self._lock:
+                    self._connection.execute(
+                        "update sync_queue set owner_user_id=? where operation_id=?",
+                        (current_user_id, row["operation_id"]),
+                    )
+                    self._connection.commit()
             try:
                 payload = json.loads(row["payload"]) if row["payload"] else None
                 if row["operation"] == "upsert":
@@ -216,11 +244,21 @@ class SyncEngine:
             record_id = str(remote["id"])
             remote_updated = str(remote.get("updated_at") or "")
             local = self._local_record(table_name, record_id)
-            if local is not None:
+            if remote.get("deleted_at"):
+                apply_remote(remote)
+                with self._lock:
+                    self._connection.execute(
+                        "delete from local_records where table_name=? and record_id=?",
+                        (table_name, record_id),
+                    )
+                    self._connection.commit()
+                applied += 1
+            elif local is not None:
                 local_payload = json.loads(local["payload"])
                 local_updated = str(local_payload.get("updated_at") or "")
                 if remote_updated and local_updated and remote_updated > local_updated:
                     apply_remote(remote)
+                    self._save_local_remote(table_name, record_id, remote)
                     applied += 1
                 elif remote_updated and local_updated and remote_updated == local_updated:
                     if local_payload != remote:
@@ -242,12 +280,15 @@ class SyncEngine:
                     )
                 elif remote_updated:
                     apply_remote(remote)
+                    self._save_local_remote(table_name, record_id, remote)
                     applied += 1
             else:
                 apply_remote(remote)
+                self._save_local_remote(table_name, record_id, remote)
                 applied += 1
             if remote_updated and (latest is None or remote_updated > latest):
                 latest = remote_updated
+
 
         with self._lock:
             self._connection.execute(
@@ -281,6 +322,28 @@ class SyncEngine:
                 "select payload, updated_at from local_records where table_name=? and record_id=?",
                 (table_name, record_id),
             ).fetchone()
+
+    def _save_local_remote(
+        self,
+        table_name: str,
+        record_id: str,
+        remote: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            self._connection.execute(
+                """
+                insert or replace into local_records
+                    (table_name, record_id, payload, updated_at)
+                values (?, ?, ?, ?)
+                """,
+                (
+                    table_name,
+                    record_id,
+                    json.dumps(remote),
+                    str(remote.get("updated_at") or utc_now()),
+                ),
+            )
+            self._connection.commit()
 
     def _record_conflict(
         self,

@@ -145,6 +145,33 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(audio_queue.completed, 2)
         self.assertFalse(tts.is_speaking.is_set())
 
+    def test_linux_playback_prebuffers_before_starting_the_player(self):
+        events = []
+        samples = np.zeros(int(tts.SAMPLE_RATE * 0.25), dtype=np.float32)
+        player = FakeAudioPlayer()
+
+        def generate():
+            events.append("first chunk generated")
+            yield samples
+            events.append("second chunk generated")
+            yield samples
+
+        def start_player(*args, **kwargs):
+            events.append("playback started")
+            return player
+
+        with patch.object(tts.subprocess, "Popen", side_effect=start_player):
+            tts.play_audio_stream(generate())
+
+        self.assertEqual(
+            events[:3],
+            [
+                "first chunk generated",
+                "second chunk generated",
+                "playback started",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,7 +107,7 @@ def play_audio(file_path: str):
 
 
 def play_audio_stream(audio_chunks: Iterable[np.ndarray]) -> None:
-    """Reproduz áudio PCM no Linux enquanto os próximos trechos são gerados."""
+    """Reproduz PCM em Linux após pré-buffer e mantém geração concorrente."""
     command = [
         "aplay",
         "-q",
@@ -121,27 +121,90 @@ def play_audio_stream(audio_chunks: Iterable[np.ndarray]) -> None:
         str(SAMPLE_RATE),
         "-",
     ]
-    process = subprocess.Popen(command, stdin=subprocess.PIPE)
-    if process.stdin is None:
-        raise RuntimeError("Não foi possível abrir o fluxo de áudio do aplay.")
+    ready_chunks: queue.Queue = queue.Queue(maxsize=8)
+    producer_stop = threading.Event()
+    finished = object()
 
-    stream = process.stdin
+    def enqueue(item) -> bool:
+        while not producer_stop.is_set():
+            try:
+                ready_chunks.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def generate() -> None:
+        try:
+            for chunk in audio_chunks:
+                if not enqueue(chunk):
+                    return
+        except Exception as error:
+            enqueue(error)
+        finally:
+            enqueue(finished)
+
+    producer = threading.Thread(target=generate, name="betty-tts-generator", daemon=True)
+    producer.start()
+    prebuffer = []
+    buffered_samples = 0
+    producer_finished = False
+    minimum_samples = int(SAMPLE_RATE * 0.4)
     try:
-        for audio in audio_chunks:
+        while buffered_samples < minimum_samples:
+            item = ready_chunks.get()
+            if item is finished:
+                producer_finished = True
+                break
+            if isinstance(item, Exception):
+                raise item
+            prebuffer.append(item)
+            buffered_samples += len(item)
+    except BaseException:
+        producer_stop.set()
+        producer.join(timeout=1)
+        raise
+
+    if not prebuffer:
+        producer.join(timeout=1)
+        return
+
+    process = None
+    stream = None
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE)
+        if process.stdin is None:
+            raise RuntimeError("Não foi possível abrir o fluxo de áudio do aplay.")
+        stream = process.stdin
+        for audio in prebuffer:
             pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
             stream.write(pcm.tobytes())
+        if not producer_finished:
+            while True:
+                item = ready_chunks.get()
+                if item is finished:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                pcm = (np.clip(item, -1.0, 1.0) * 32767).astype("<i2")
+                stream.write(pcm.tobytes())
         stream.close()
         return_code = process.wait()
     except BaseException:
-        if process.poll() is None:
+        producer_stop.set()
+        if process is not None and process.poll() is None:
             process.terminate()
-        if not stream.closed:
+        if stream is not None and not stream.closed:
             try:
                 stream.close()
             except BrokenPipeError:
                 pass
-        process.wait()
+        if process is not None:
+            process.wait()
         raise
+    finally:
+        producer_stop.set()
+        producer.join(timeout=1)
 
     if return_code:
         raise subprocess.CalledProcessError(return_code, command)

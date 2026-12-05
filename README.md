@@ -29,8 +29,15 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
     (controle do Spotify e comando de mídia no Windows; `playerctl` e `hyprlock` no Linux)
 
 - `monitor()`
-  - Checa bateria e CPU periodicamente
-  - Emite alertas via voz quando necessário
+  - Checa a bateria periodicamente
+- Proteção de recursos (`src/betty/resource_monitor.py`)
+  - Monitora separadamente CPU/RAM global e da Betty e memória disponível
+  - Exige persistência do limite, usa histerese e intervalo de recuperação antes de novo alerta
+  - Os limites podem ser ajustados com `BETTY_CPU_GLOBAL_LIMIT`,
+    `BETTY_CPU_BETTY_LIMIT`, `BETTY_RAM_GLOBAL_LIMIT`,
+    `BETTY_RAM_BETTY_LIMIT_PERCENT`, `BETTY_RESOURCE_ALERT_SECONDS`,
+    `BETTY_RESOURCE_CRITICAL_SECONDS`,
+    `BETTY_RESOURCE_HYSTERESIS_PERCENT` e `BETTY_RESOURCE_RECOVERY_SECONDS`
 
 - `monitor_screen()`
   - Analisa a tela em intervalos aleatórios e comenta o conteúdo observado com a personalidade da Betty
@@ -121,7 +128,9 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 ### 5. Agenda e lembretes
 
 - Cria compromissos e lembretes únicos, diários ou semanais a partir de comandos
-  em português com data e horário explícitos ou relativos, como "amanhã às 14".
+  em português; expressões simples como "daqui a 5 minutos", "daqui a 1 hora",
+  "amanhã" e "hoje às 20:00" são interpretadas localmente sem depender do modelo.
+- Lembretes sem horário informado para "amanhã" usam 09:00 no fuso local.
 - Avisa por voz quando um lembrete vence; lembretes recorrentes avançam para a
   próxima ocorrência e tarefas continuam pendentes até serem concluídas.
 - `TODAY_AGENDA` consulta os compromissos de hoje.
@@ -412,6 +421,15 @@ registrados como conflitos locais para revisão, sem sobrescrever silenciosament
 os dados.
 
 ## Android / Termux
+
+No Termux, inicie a interface Android a partir da raiz do projeto com:
+
+```sh
+./run_android.sh
+```
+
+O script entra na raiz do projeto e seleciona a interface Android
+automaticamente.
 
 No Termux ARM64, use Python 3.13 ou superior:
 

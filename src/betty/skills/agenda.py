@@ -59,11 +59,19 @@ def _read_reminders() -> list[dict]:
         reminder.setdefault("updated_at", datetime.now().astimezone().isoformat())
         reminder.setdefault("origin_device_id", "")
         reminder.setdefault("deleted_at", None)
-        datetime.fromisoformat(reminder["due_at"])
+        due_at = datetime.fromisoformat(reminder["due_at"])
+        local_due_at = _local_time(due_at).isoformat(timespec="minutes")
+        if reminder["due_at"] != local_due_at:
+            reminder["due_at"] = local_due_at
+            migrated = True
         if reminder.get("notified_at") is not None:
             if not isinstance(reminder["notified_at"], str):
                 raise ValueError("A agenda contém um lembrete inválido.")
-            datetime.fromisoformat(reminder["notified_at"])
+            notified_at = datetime.fromisoformat(reminder["notified_at"])
+            local_notified_at = _local_time(notified_at).isoformat(timespec="minutes")
+            if reminder["notified_at"] != local_notified_at:
+                reminder["notified_at"] = local_notified_at
+                migrated = True
 
     if migrated:
         _write_reminders(reminders)

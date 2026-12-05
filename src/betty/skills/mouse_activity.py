@@ -3,7 +3,7 @@ import threading
 import time
 from datetime import datetime
 import sys
-import pyautogui
+
 POLL_INTERVAL = 2
 ACTIVE_WITHIN = 5 * 60
 
@@ -26,13 +26,14 @@ def mouse_active_within(
         )
 
 
-def monitor_mouse_activity() -> None:
+def monitor_mouse_activity(stop_event: threading.Event | None = None) -> None:
     global _last_movement, _last_position
 
     last_error = None
 
-    while True:
+    while stop_event is None or not stop_event.is_set():
         error_message = None
+        position = None
         if sys.platform.startswith("linux"):
             try:
 
@@ -55,12 +56,16 @@ def monitor_mouse_activity() -> None:
                 error_message = f"hyprctl excedeu o tempo limite: {error}"
             except ValueError as error:
                 error_message = f"posição do cursor inválida: {error}"
-        if sys.platform.startswith("win"):
+        elif sys.platform.startswith("win"):
             try:
+                import pyautogui
                 position = pyautogui.position()
             except Exception as e:
                 error_message = f"{e}"
         else:
+            error_message = f"plataforma não suportada: {sys.platform}"
+
+        if error_message is None and position is not None:
             last_error = None
             current_time = datetime.now()
 
@@ -71,15 +76,16 @@ def monitor_mouse_activity() -> None:
                 elif _last_position is None:
                     _last_position = position
 
-            time.sleep(POLL_INTERVAL)
-            continue
-
-        with _lock:
-            _last_position = None
-            _last_movement = None
+        else:
+            with _lock:
+                _last_position = None
+                _last_movement = None
 
         if error_message != last_error:
             print(f"[Betty] Erro ao consultar movimento do mouse: {error_message}")
             last_error = error_message
 
-        time.sleep(POLL_INTERVAL)
+        if stop_event is None:
+            time.sleep(POLL_INTERVAL)
+        else:
+            stop_event.wait(POLL_INTERVAL)

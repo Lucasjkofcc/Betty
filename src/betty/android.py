@@ -13,6 +13,7 @@ from .supabase import (
     device_id,
 )
 from .sync import SyncEngine
+import getpass
 
 
 def _print_help() -> None:
@@ -126,10 +127,15 @@ def run_android() -> None:
                 )
             print("[Betty] Informação salva na memória.")
             continue
-        if lower.startswith("login ") or lower.startswith("cadastro "):
-            parts = command.split()
-            if len(parts) != 3:
-                print("[Betty] Use: login e@dominio senha")
+        if lower == "login" or lower.startswith("login ") or lower == "cadastro" or lower.startswith("cadastro "):
+            parts = command.strip().split(maxsplit=2)
+            email = parts[1].strip() if len(parts) >= 2 else ""
+            if not email:
+                print("[Betty] Use: login e@dominio")
+                continue
+            password = getpass.getpass("Senha: ")
+            if not password:
+                print("[Betty] É necessário informar uma senha.")
                 continue
             if supabase is None:
                 try:
@@ -140,10 +146,10 @@ def run_android() -> None:
                     continue
             try:
                 if lower.startswith("cadastro"):
-                    supabase.sign_up(parts[1], parts[2])
+                    supabase.sign_up(email, password)
                     print("[Betty] Cadastro solicitado. Confirme o e-mail se necessário.")
                 else:
-                    supabase.sign_in(parts[1], parts[2])
+                    supabase.sign_in(email, password)
                     print("[Betty] Login concluído.")
             except (SupabaseAuthError, SupabaseUnavailable, SupabaseError) as error:
                 print(f"[Betty] Falha de conta: {error}")

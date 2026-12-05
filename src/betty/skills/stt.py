@@ -297,56 +297,77 @@ def listen_for_command(stop_event=None, should_pause=None):
     recognizer = _create_wake_word_recognizer()
     command_audio = None
 
-    try:
-        with _microphone_lock:
-            with sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="int16",
-                blocksize=WAKE_WORD_BLOCK_SIZE,
-                device=_get_input_device(),
-            ) as stream:
-                print(
-                    '[Betty] Aguardando a palavra de ativação "Betty" '
-                    "com reconhecimento local..."
-                )
-                while True:
-                    recording, overflowed = stream.read(WAKE_WORD_BLOCK_SIZE)
-                    if overflowed:
-                        print("[Betty] Aviso: o microfone perdeu um bloco de áudio.")
+    print(
+        '[Betty] Aguardando a palavra de ativação "Betty" '
+        "com reconhecimento local..."
+    )
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return ""
+        if should_pause is not None and should_pause():
+            if stop_event is not None:
+                stop_event.wait(0.05)
+            else:
+                time.sleep(0.05)
+            continue
+        try:
+            with _microphone_lock:
+                with sd.InputStream(
+                    samplerate=SAMPLE_RATE,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=WAKE_WORD_BLOCK_SIZE,
+                    device=_get_input_device(),
+                ) as stream:
+                    restart_stream = False
+                    while True:
+                        if stop_event is not None and stop_event.is_set():
+                            return ""
+                        if should_pause is not None and should_pause():
+                            recognizer.Reset()
+                            restart_stream = True
+                            break
+                        recording, overflowed = stream.read(WAKE_WORD_BLOCK_SIZE)
+                        if overflowed:
+                            print("[Betty] Aviso: o microfone perdeu um bloco de áudio.")
 
-                    frame = np.asarray(recording, dtype=np.int16).reshape(-1)
-                    if stop_event is not None and stop_event.is_set():
-                        return ""
-                    if should_pause is not None and should_pause():
-                        recognizer.Reset()
-                        continue
+                        frame = np.asarray(recording, dtype=np.int16).reshape(-1)
+                        if should_pause is not None and should_pause():
+                            recognizer.Reset()
+                            restart_stream = True
+                            break
 
-                    try:
-                        if recognizer.AcceptWaveform(frame.tobytes()):
-                            result = json.loads(recognizer.Result())
-                            detected_text = result.get("text", "")
-                        else:
-                            partial = json.loads(recognizer.PartialResult())
-                            detected_text = partial.get("partial", "")
-                    except Exception as error:
-                        raise WakeWordConfigurationError(
-                            f"Falha no reconhecimento local do wake word: {error}"
-                        ) from error
+                        try:
+                            if recognizer.AcceptWaveform(frame.tobytes()):
+                                result = json.loads(recognizer.Result())
+                                detected_text = result.get("text", "")
+                            else:
+                                partial = json.loads(recognizer.PartialResult())
+                                detected_text = partial.get("partial", "")
+                        except Exception as error:
+                            raise WakeWordConfigurationError(
+                                f"Falha no reconhecimento local do wake word: {error}"
+                            ) from error
 
-                    if _contains_wake_word(detected_text):
-                        print("[Betty] Palavra de ativação detectada.")
-                        command_audio = _capture_command(
-                            stream,
-                            frame,
-                            stop_event=stop_event,
-                            should_pause=should_pause,
-                        )
+                        if _contains_wake_word(detected_text):
+                            print("[Betty] Palavra de ativação detectada.")
+                            command_audio = _capture_command(
+                                stream,
+                                frame,
+                                stop_event=stop_event,
+                                should_pause=should_pause,
+                            )
+                            break
+                    if command_audio is not None:
                         break
-    except sd.PortAudioError as error:
-        raise MicrophoneError(
-            f"Não foi possível acessar o microfone: {error}"
-        ) from error
+                    if restart_stream:
+                        continue
+        except sd.PortAudioError as error:
+            raise MicrophoneError(
+                f"Não foi possível acessar o microfone: {error}"
+            ) from error
+        if command_audio is not None:
+            break
 
     if command_audio is None:
         return ""
