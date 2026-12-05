@@ -1,10 +1,7 @@
-import sys
-
-from .memory import get_memory, load_memory, save_memory
+from .memory import load_memory, save_memory
 from .platform import is_android
 from .qwen import conversar
 from .skills.agenda import (
-    create_reminder,
     list_pending_reminders,
     list_today_reminders,
 )

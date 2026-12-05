@@ -10,6 +10,7 @@ import random
 import re
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 MODEL = "qwen2.5:3b"
 MODEL_TIMEOUT_SECONDS = 120
@@ -41,6 +42,51 @@ _client_lock = threading.Lock()
 _complaint_lock = threading.Lock()
 _last_complaint = None
 _complaints_enabled = True
+
+
+class _OllamaAPIError(RuntimeError):
+    def __init__(self, message, status_code):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class _HttpOllamaClient:
+    def __init__(self, host, timeout):
+        self._client = httpx.Client(
+            base_url=host.rstrip("/"),
+            timeout=httpx.Timeout(timeout),
+        )
+
+    def chat(self, *, model, messages, options, keep_alive):
+        response = self._client.post(
+            "/api/chat",
+            json={
+                "model": model,
+                "messages": messages,
+                "options": options,
+                "keep_alive": keep_alive,
+            },
+        )
+        if response.status_code >= 400:
+            try:
+                message = response.json().get("error")
+            except (ValueError, AttributeError):
+                message = None
+            raise _OllamaAPIError(
+                message or f"Resposta HTTP {response.status_code} do Ollama.",
+                response.status_code,
+            )
+        try:
+            data = response.json()
+            content = data["message"]["content"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise RuntimeError("O Ollama retornou uma resposta inválida.") from error
+        if not isinstance(content, str):
+            raise RuntimeError("O Ollama retornou conteúdo inválido.")
+        return SimpleNamespace(message=SimpleNamespace(content=content))
+
+
+_OLLAMA_RESPONSE_ERROR = getattr(ollama, "ResponseError", _OllamaAPIError)
 
 personalidade = Path(__file__).with_name("personalidade.txt").read_text(
     encoding="utf-8"
@@ -200,11 +246,13 @@ def _call_qwen(system_prompt, user_prompt, *, temperature=0.2, max_tokens=256):
             options={"temperature": temperature, "num_predict": max_tokens},
             keep_alive="5m",
         )
-    except getattr(ollama, "ResponseError", RuntimeError) as error:
-        if ollama is None:
+    except _OllamaAPIError as error:
+        if error.status_code == 404:
             raise RuntimeError(
-                "O cliente Ollama não está instalado nesta instalação."
+                f"O modelo local {MODEL} não está instalado no Ollama."
             ) from error
+        raise RuntimeError(f"Falha do Ollama ao executar {MODEL}: {error}") from error
+    except _OLLAMA_RESPONSE_ERROR as error:
         if error.status_code == 404:
             raise RuntimeError(
                 f"O modelo local {MODEL} não está instalado no Ollama."
@@ -227,13 +275,18 @@ def _get_ollama_client():
         return _ollama_client
     with _client_lock:
         if _ollama_client is None:
-            if ollama is None:
-                raise RuntimeError(
-                    "O cliente Ollama não está instalado nesta instalação."
-                )
             try:
-                host = os.environ.get("BETTY_OLLAMA_HOST")
-                if host:
+                host = (
+                    os.environ.get("BETTY_OLLAMA_HOST")
+                    or os.environ.get("OLLAMA_HOST")
+                    or "http://127.0.0.1:11434"
+                )
+                if ollama is None:
+                    _ollama_client = _HttpOllamaClient(
+                        host,
+                        MODEL_TIMEOUT_SECONDS,
+                    )
+                elif host != "http://127.0.0.1:11434":
                     _ollama_client = ollama.Client(
                         host=host,
                         timeout=MODEL_TIMEOUT_SECONDS,

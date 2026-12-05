@@ -9,19 +9,19 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "ddgs>=9.16.0",
     "httpx>=0.27.0",
-    "ollama>=0.6.3",
 ]
 
 [project.optional-dependencies]
 desktop = [
     "dbus-next>=0.2.3",
+    "ddgs>=9.16.0",
     "kokoro>=0.9.4",
     "libspotifyctl>=0.3.4",
     "mss>=10.0.0",
     "numpy>=2.5.2",
     "nemo_toolkit[asr]>=2.7.0",
+    "ollama>=0.6.3",
     "opencv-python>=5.0.0.93",
     "openmeteo-requests>=1.7.5",
     "pandas>=3.0.6",
@@ -37,7 +37,6 @@ desktop = [
     "websockets>=15.0",
 ]
 android = [
-    "psutil>=7.2.2",
 ]
 
 [project.scripts]

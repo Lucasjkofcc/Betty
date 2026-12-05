@@ -45,6 +45,47 @@ class QwenTests(unittest.TestCase):
         self.assertIs(first, second)
         factory.assert_called_once_with(timeout=qwen.MODEL_TIMEOUT_SECONDS)
 
+    def test_http_fallback_uses_ollama_api_without_sdk(self):
+        response = SimpleNamespace(
+            status_code=200,
+            json=lambda: {"message": {"content": "resposta local"}},
+        )
+        client = SimpleNamespace(post=unittest.mock.Mock(return_value=response))
+        with (
+            patch.object(qwen, "ollama", None),
+            patch.object(qwen, "_ollama_client", None),
+            patch.dict("os.environ", {"BETTY_OLLAMA_HOST": "http://ollama-host:11434"}),
+            patch("betty.qwen.httpx.Client", return_value=client) as factory,
+        ):
+            result = qwen._call_qwen("system", "mensagem")
+
+        self.assertEqual("resposta local", result)
+        factory.assert_called_once_with(
+            base_url="http://ollama-host:11434",
+            timeout=httpx.Timeout(qwen.MODEL_TIMEOUT_SECONDS),
+        )
+        request = client.post.call_args
+        self.assertEqual("/api/chat", request.args[0])
+        self.assertEqual("qwen2.5:3b", request.kwargs["json"]["model"])
+        self.assertEqual(
+            [{"role": "system", "content": "system"}, {"role": "user", "content": "mensagem"}],
+            request.kwargs["json"]["messages"],
+        )
+
+    def test_http_fallback_reports_missing_model(self):
+        response = SimpleNamespace(
+            status_code=404,
+            json=lambda: {"error": "model not found"},
+        )
+        client = SimpleNamespace(post=unittest.mock.Mock(return_value=response))
+        with (
+            patch.object(qwen, "ollama", None),
+            patch.object(qwen, "_ollama_client", None),
+            patch("betty.qwen.httpx.Client", return_value=client),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "não está instalado"):
+                qwen._call_qwen("system", "mensagem")
+
     def test_invalid_or_explanatory_router_output_is_never_executable(self):
         for output in (
             "POWEROFF\nVou desligar o computador.",

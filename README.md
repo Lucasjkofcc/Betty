@@ -196,8 +196,8 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 
 
 ```bash
-uv sync
-uv run betty
+uv sync --extra desktop
+uv run --extra desktop betty
 ```
 ### Wake Word
 Depois de detectar “Betty”, a escuta aguarda até quatro segundos pelo início do comando e encerra a captura após 0,8 segundo de silêncio. Assim, uma pausa breve entre a ativação e o comando não é confundida com o fim da fala. O Parakeet reconhece automaticamente o idioma; a transcrição alternativa “Batch” para a ativação é descartada. Respostas curtas como “horário” também são interpretadas como pedido da hora.
@@ -417,7 +417,7 @@ No Termux ARM64, use Python 3.13 ou superior:
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install -e .
+.venv/bin/pip install -e '.[android]'
 betty
 ```
 
@@ -428,3 +428,13 @@ Ollama remoto ou local por `BETTY_OLLAMA_HOST`, por exemplo:
 ```env
 BETTY_OLLAMA_HOST=http://192.168.1.20:11434
 ```
+
+No Android, a Betty conversa com Ollama pela API HTTP usando `httpx`; o SDK
+Python do Ollama e a pesquisa web ficam no extra desktop.
+
+O extra Android não instala `psutil`. CPU, memória, uptime e armazenamento usam
+interfaces do sistema (`/proc` e `shutil`); temperatura só é exibida se o
+Android expuser sensores térmicos. Bateria usa o `psutil` no desktop e,
+opcionalmente, `termux-battery-status` (Termux:API) no Android. Se a Termux:API
+não estiver disponível, a Betty informa que a leitura de bateria não está
+disponível.
