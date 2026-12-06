@@ -18,9 +18,15 @@ class ResourceMonitor:
         self.shutdown = shutdown
         self.stop_event = threading.Event()
         self._state_lock = threading.RLock()
-        self.enabled = os.environ.get("BETTY_RESOURCE_PROTECTION", "1").casefold() not in {"0", "false", "off", "no"}
-        self.check_interval = max(1.0, float(os.environ.get("BETTY_RESOURCE_CHECK_SECONDS", "5")))
-        self.warning_seconds = max(1.0, float(os.environ.get("BETTY_RESOURCE_CRITICAL_SECONDS", "30")))
+        self.enabled = os.environ.get(
+            "BETTY_RESOURCE_PROTECTION", "1"
+        ).casefold() not in {"0", "false", "off", "no"}
+        self.check_interval = max(
+            1.0, float(os.environ.get("BETTY_RESOURCE_CHECK_SECONDS", "5"))
+        )
+        self.warning_seconds = max(
+            1.0, float(os.environ.get("BETTY_RESOURCE_CRITICAL_SECONDS", "30"))
+        )
         self.alert_seconds = min(
             self.warning_seconds,
             max(0.0, float(os.environ.get("BETTY_RESOURCE_ALERT_SECONDS", "10"))),
@@ -40,7 +46,9 @@ class ResourceMonitor:
             "ram_betty": float(os.environ.get("BETTY_RAM_BETTY_LIMIT_PERCENT", "40")),
             "cpu_betty": float(os.environ.get("BETTY_CPU_BETTY_LIMIT", "85")),
         }
-        self.minimum_available_mb = float(os.environ.get("BETTY_RAM_AVAILABLE_MIN_MB", "500"))
+        self.minimum_available_mb = float(
+            os.environ.get("BETTY_RAM_AVAILABLE_MIN_MB", "500")
+        )
         self._psutil = None
         self.available = False
         self.error = None
@@ -54,6 +62,7 @@ class ResourceMonitor:
         self.thread = None
         try:
             import psutil
+
             self._psutil = psutil
             self._process = psutil.Process()
             psutil.cpu_percent(None)
@@ -61,11 +70,17 @@ class ResourceMonitor:
             self._process.cpu_times()
             self.available = True
         except ImportError:
-            self.error = "psutil não está instalado; monitoramento de recursos indisponível."
+            self.error = (
+                "psutil não está instalado; monitoramento de recursos indisponível."
+            )
         except (OSError, RuntimeError) as error:
-            self.error = f"Não foi possível iniciar o monitoramento de recursos: {error}"
+            self.error = (
+                f"Não foi possível iniciar o monitoramento de recursos: {error}"
+            )
         except self._psutil.Error as error:
-            self.error = f"Não foi possível iniciar o monitoramento de recursos: {error}"
+            self.error = (
+                f"Não foi possível iniciar o monitoramento de recursos: {error}"
+            )
 
     def start(self) -> None:
         if self.thread is not None and self.thread.is_alive():
@@ -151,10 +166,15 @@ class ResourceMonitor:
         elapsed = max(wall_now - wall_before, 0.001)
         process_delta = process_cpu_now - process_before
         monitor_delta = max(0.0, monitor_cpu_now - monitor_before)
-        return max(
-            0.0,
-            process_delta - monitor_delta,
-        ) / elapsed / max(logical_cpu_count, 1) * 100
+        return (
+            max(
+                0.0,
+                process_delta - monitor_delta,
+            )
+            / elapsed
+            / max(logical_cpu_count, 1)
+            * 100
+        )
 
     def _critical_resources(self, values: dict) -> dict[str, tuple[float, float]]:
         return {
@@ -195,6 +215,15 @@ class ResourceMonitor:
         else:
             message = f"{resource} em {value:.1f}%, limite de {limit:.1f}%."
         print(f"[Betty] ALERTA DE RECURSOS — {message}")
+        from .app_logging import log_event
+
+        log_event(
+            "resource_limit_alert",
+            level=15,
+            resource=resource,
+            value=round(value, 1),
+            limit=round(limit, 1),
+        )
         if self.announce:
             try:
                 self.announce(message)
@@ -204,7 +233,9 @@ class ResourceMonitor:
                     f"disponível no terminal: {error}"
                 )
 
-    def _record(self, event: str, resource: str = "", values: dict | None = None) -> None:
+    def _record(
+        self, event: str, resource: str = "", values: dict | None = None
+    ) -> None:
         try:
             path = betty_data_dir() / "resource-monitor.log"
             parts = [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), event]
@@ -260,13 +291,20 @@ class ResourceMonitor:
                 self._active_incidents[resource] = now
                 self._record("limite_ultrapassado", resource, values)
 
-        for resource, started in self._active_incidents.items():
+        for resource, started in tuple(self._active_incidents.items()):
             duration = now - started
-            if not self._shutdown_started.is_set():
+            if (
+                duration >= self.alert_seconds
+                and resource not in self._alerted_incidents
+            ):
                 value, limit = self._critical_resources(values)[resource]
                 self._warn(resource, value, limit)
+                self._record(f"alerta_duracao={duration:.1f}s", resource, values)
+                self._alerted_incidents.add(resource)
+
+            if duration >= self.warning_seconds and not self._shutdown_started.is_set():
                 self._record(
-                    f"encerramento_solicitado_imediatamente_duracao={duration:.1f}s",
+                    f"encerramento_solicitado_duracao={duration:.1f}s",
                     resource,
                     values,
                 )

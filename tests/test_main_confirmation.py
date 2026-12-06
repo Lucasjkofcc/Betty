@@ -78,6 +78,28 @@ class CriticalActionConfirmationTests(unittest.TestCase):
 
         classify.assert_not_called()
 
+    def test_browser_search_uses_waiting_search_helper_and_reports_results(self):
+        results = [
+            {
+                "number": 1,
+                "title": "Curiosidades sobre hipopótamos",
+                "url": "https://example.org/hipopotamos",
+                "description": "",
+            }
+        ]
+        with (
+            patch.object(main, "classify", return_value="BROWSER_SEARCH|hipopótamos"),
+            patch.object(main, "search_browser", return_value=results) as search,
+            patch.object(main, "responder") as respond,
+        ):
+            main._processar_comando("pesquise no Firefox da Betty hipopótamos")
+
+        search.assert_called_once_with("hipopótamos", max_results=5)
+        respond.assert_called_once_with(
+            "Resultados: 1. Curiosidades sobre hipopótamos — "
+            "https://example.org/hipopotamos"
+        )
+
     def test_poweroff_requires_explicit_confirmation(self):
         with (
             patch.object(main, "classify", return_value="POWEROFF"),

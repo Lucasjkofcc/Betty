@@ -72,6 +72,59 @@ class BrowserControllerTests(unittest.TestCase):
             self.assertTrue(controller.forward())
             self.assertTrue(controller.refresh())
 
+    def test_plain_search_query_opens_mojeek(self):
+        controller = browser.BrowserController(profile=self.temp_profile.name)
+        self.assertEqual(
+            "https://www.mojeek.com/search?q=curiosidades+sobre+hipop%C3%B3tamos",
+            controller._normalize_url("curiosidades sobre hipopótamos"),
+        )
+
+    def test_search_uses_mojeek_instead_of_google(self):
+        controller = browser.BrowserController(profile=self.temp_profile.name)
+        expected = [{"title": "Hipopótamos", "url": "https://example.org", "description": ""}]
+        wait = Mock()
+        with (
+            patch.object(controller, "open", return_value=True) as open_page,
+            patch.object(controller, "_wait", return_value=wait),
+            patch.object(controller, "search_results", return_value=expected),
+        ):
+            results = controller.search("curiosidades sobre hipopótamos")
+
+        self.assertEqual(expected, results)
+        open_page.assert_called_once_with(
+            "https://www.mojeek.com/search?q=curiosidades+sobre+hipop%C3%B3tamos"
+        )
+        wait.until.assert_called_once()
+
+    def test_search_results_extracts_mojeek_title_and_snippet(self):
+        controller = browser.BrowserController(profile=self.temp_profile.name)
+        link = Mock()
+        link.get_attribute.return_value = "https://example.org/hipopotamos"
+        link.text = "Curiosidades sobre hipopótamos"
+        snippet = Mock()
+        snippet.text = "O hipopótamo passa grande parte do dia na água."
+        item = Mock()
+        item.find_element.return_value = link
+        item.find_elements.return_value = [snippet]
+        driver = Mock()
+        driver.find_elements.return_value = [item]
+        controller.driver = driver
+
+        with patch.object(controller, "_session_alive", return_value=True):
+            results = controller.search_results(limit=5)
+
+        self.assertEqual(
+            [
+                {
+                    "number": 1,
+                    "title": "Curiosidades sobre hipopótamos",
+                    "url": "https://example.org/hipopotamos",
+                    "description": "O hipopótamo passa grande parte do dia na água.",
+                }
+            ],
+            results,
+        )
+
     def test_profile_arguments_are_isolated(self):
         controller = browser.BrowserController(profile="/tmp/betty-profile")
         options = controller._new_options()
@@ -79,6 +132,31 @@ class BrowserControllerTests(unittest.TestCase):
         self.assertIn("-no-remote", args)
         self.assertIn("-profile", args)
         self.assertIn("/tmp/betty-profile", args)
+
+    def test_sensitive_actions_require_confirmation_and_captcha_is_detected(self):
+        self.assertEqual(
+            "confirmation_required",
+            browser.classify_browser_action("enviar", "formulário com endereço"),
+        )
+        self.assertEqual(
+            "confirmation_required",
+            browser.classify_browser_action("Comprar", "checkout"),
+        )
+        self.assertEqual(
+            "common",
+            browser.classify_browser_action("Abrir", "nova página"),
+        )
+        self.assertTrue(browser.detect_captcha("A página exige reCAPTCHA"))
+        self.assertFalse(browser.detect_captcha("Página normal"))
+
+    def test_profile_environment_override_is_honored(self):
+        with unittest.mock.patch.dict(
+            "os.environ",
+            {"BETTY_FIREFOX_PROFILE": "/tmp/exclusive-betty-profile"},
+            clear=True,
+        ):
+            profile = browser._profile_path()
+        self.assertEqual("/tmp/exclusive-betty-profile", profile)
 
 
 if __name__ == "__main__":

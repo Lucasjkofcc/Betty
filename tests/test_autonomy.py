@@ -25,6 +25,22 @@ class AutonomyTests(unittest.TestCase):
         autonomy.memory.MEMORY_FILE = self.memory_file
         self.temp.cleanup()
 
+    def test_relevant_knowledge_context_includes_sources_and_epistemic_status(self):
+        autonomy.save_knowledge(
+            subject="Hipopótamos",
+            description="Mamíferos semiaquáticos",
+            explanation="Hipopótamos passam muito tempo na água.",
+            sources=[{"title": "Fonte zoológica", "url": "https://example.test/hipopotamos"}],
+            evidence_status="source_supported",
+        )
+        context = autonomy.retrieve_knowledge_context(
+            "O que você aprendeu sobre hipopótamos?"
+        )
+        self.assertIn("Hipopótamos", context)
+        self.assertIn("Fonte zoológica", context)
+        self.assertIn("https://example.test/hipopotamos", context)
+        self.assertIn("fato com suporte", context.casefold())
+
     def test_knowledge_persists_and_is_retrievable_after_reinitialization(self):
         record = autonomy.save_knowledge(
             subject="Protocolo DNS",
@@ -594,6 +610,50 @@ class AutonomyTests(unittest.TestCase):
         with patch.object(manager, "run_one", side_effect=lambda **_kwargs: completed.set()):
             manager.request_activity()
             self.assertTrue(completed.wait(2))
+        manager.stop()
+
+    def test_user_interrupt_has_fresh_cancel_context_for_next_activity(self):
+        manager = autonomy.AutonomyManager(
+            interval_seconds=1800,
+            initial_delay_seconds=3600,
+        )
+        first_cancel = threading.Event()
+        manager._cancel = first_cancel
+        manager.interrupt()
+        self.assertTrue(manager._cancel.is_set())
+
+        with (
+            patch.object(manager, "choose_activity", return_value={
+                "category": "random_exploration",
+                "topic": "Nova atividade",
+                "reason": "teste",
+                "activity_kind": "research",
+                "search_query": "Nova atividade",
+            }),
+            patch.object(autonomy, "learn", return_value={
+                "status": "completed",
+                "knowledge": {"id": "knowledge:nova"},
+            }),
+        ):
+            result = manager.run_one()
+
+        self.assertEqual("completed", result["status"])
+        self.assertIsNot(manager._cancel, first_cancel)
+        self.assertFalse(manager._cancel.is_set())
+        manager.stop()
+
+    def test_repeated_interrupts_and_shutdown_stop_all_new_work(self):
+        manager = autonomy.AutonomyManager(
+            interval_seconds=1800,
+            initial_delay_seconds=3600,
+        )
+        manager.interrupt()
+        manager.interrupt()
+        self.assertTrue(manager._cancel.is_set())
+        manager.shutdown()
+        self.assertTrue(manager._shutdown_event.is_set())
+        result = manager.run_one()
+        self.assertEqual("cancelled", result["status"])
         manager.stop()
 
 

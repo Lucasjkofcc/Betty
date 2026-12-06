@@ -279,27 +279,54 @@ def request_sync() -> None:
 
 def shutdown_sync(timeout: float = 8.0, *, full_sync: bool = True) -> bool:
     global _client, _engine
+    deadline = time.monotonic() + max(0.0, timeout)
     stop_auto_sync()
     thread = _auto_thread
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=min(2.0, max(0.0, timeout)))
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     engine = _engine
     client = _client
     sync_succeeded = True
+    sync_can_close_engine = True
     pending_before = engine.pending_count() if engine is not None else 0
 
     if engine is not None and client is not None and client.is_connected():
         if client.internet_available():
             try:
-                if full_sync:
-                    engine.synchronize(synchronization_collections())
+                result = {"done": False, "succeeded": False}
+
+                def sync_worker() -> None:
+                    try:
+                        if full_sync:
+                            engine.synchronize(synchronization_collections())
+                        else:
+                            engine.flush()
+                        result["succeeded"] = engine.pending_count() == 0
+                    except SupabaseError as error:
+                        result["error"] = str(error)
+                    finally:
+                        result["done"] = True
+
+                worker = threading.Thread(
+                    target=sync_worker,
+                    name="betty-final-sync",
+                    daemon=True,
+                )
+                worker.start()
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+                if not result["done"]:
+                    sync_succeeded = False
+                    sync_can_close_engine = False
+                    _last_error = "timeout global do encerramento"
                 else:
-                    engine.flush()
-                sync_succeeded = engine.pending_count() == 0
+                    sync_succeeded = bool(result["succeeded"])
+                    if "error" in result:
+                        sync_succeeded = False
+                        _last_error = str(result["error"])
                 if sync_succeeded:
                     _last_error = None
-            except SupabaseError as error:
+            except (SupabaseError, sqlite3.Error, OSError) as error:
                 sync_succeeded = False
                 _last_error = str(error)
         else:
@@ -308,17 +335,18 @@ def shutdown_sync(timeout: float = 8.0, *, full_sync: bool = True) -> bool:
     elif engine is not None and pending_before:
         sync_succeeded = False
 
-    try:
-        if engine is not None:
-            engine.close()
-            _engine = None
-    except sqlite3.Error as error:
-        sync_succeeded = False
-        _last_error = str(error)
-    finally:
-        if client is not None:
-            client.close()
-            _client = None
+    if sync_can_close_engine:
+        try:
+            if engine is not None:
+                engine.close()
+                _engine = None
+        except sqlite3.Error as error:
+            sync_succeeded = False
+            _last_error = str(error)
+        finally:
+            if client is not None:
+                client.close()
+                _client = None
     return sync_succeeded
 
 

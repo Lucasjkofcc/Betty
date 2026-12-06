@@ -342,11 +342,11 @@ class QwenTests(unittest.TestCase):
         )
         self.assertEqual("", qwen.finalizar_resposta("  "))
 
-    def test_search_summary_restores_source_numbers_and_rejects_reordered_values(self):
+    def test_search_summary_normalizes_list_numbers_and_restores_reordered_values(self):
         results = [{"title": "Preço", "snippet": "O valor é 25% e a taxa é 4%."}]
         client = FakeOllamaClient(
             [
-                "O valor é BETTYVALORABETTY e a taxa é BETTYVALORBBETTY.",
+                "1. O valor é BETTYVALORABETTY.\n2. A taxa é BETTYVALORBBETTY.",
                 "A taxa é BETTYVALORBBETTY e o valor é BETTYVALORABETTY.",
             ]
         )
@@ -359,6 +359,47 @@ class QwenTests(unittest.TestCase):
         self.assertIn("25%", invalid)
         self.assertIn("4%", invalid)
         self.assertNotIn("BETTYVALOR", valid + invalid)
+
+    def test_search_summary_falls_back_to_source_snippets_if_model_changes_values(self):
+        results = [
+            {
+                "title": "Hipopótamos",
+                "snippet": "Hipopótamos podem ficar submersos por cerca de cinco minutos.",
+            }
+        ]
+        client = FakeOllamaClient(["Eles ficam submersos por 50 minutos."])
+        with patch.object(qwen, "_ollama_client", client):
+            summary = qwen.summarize_search("hipopótamos", results)
+
+        self.assertIn("cinco minutos", summary)
+        self.assertNotIn("50 minutos", summary)
+
+    def test_search_summary_does_not_return_spanish_snippets_as_fallback(self):
+        results = [
+            {
+                "title": "Curiosidades de hipopótamos",
+                "snippet": "Descubre estos increíbles datos; los hipopótamos pueden nadar.",
+            }
+        ]
+        client = FakeOllamaClient(["Los hipopótamos pueden nadar."])
+        with patch.object(qwen, "_ollama_client", client):
+            summary = qwen.summarize_search("hipopótamos", results)
+
+        self.assertIn("não consegui resumir em português", summary)
+        self.assertNotIn("Descubre", summary)
+        self.assertNotIn("hipopótamos pueden", summary)
+
+    def test_search_summary_falls_back_to_sources_when_item_count_is_wrong(self):
+        results = [
+            {"title": "Fato 1", "snippet": "O hipopótamo vive na África."},
+            {"title": "Fato 2", "snippet": "É um mamífero semiaquático."},
+        ]
+        client = FakeOllamaClient(["- Vive na África."])
+        with patch.object(qwen, "_ollama_client", client):
+            summary = qwen.summarize_search("2 curiosidades sobre hipopótamos", results)
+
+        self.assertIn("O hipopótamo vive na África", summary)
+        self.assertIn("É um mamífero semiaquático", summary)
 
     def test_screen_comment_restores_values_and_falls_back_on_altered_values(self):
         client = FakeOllamaClient(

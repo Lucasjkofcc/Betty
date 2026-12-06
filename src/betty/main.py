@@ -34,6 +34,7 @@ else:
         volume_down,
         mute,
         open_program,
+        open_personal_site,
         open_steam_game,
         search_web,
         poweroff,
@@ -100,6 +101,7 @@ else:
         read_element,
         get_links,
         get_search_results,
+        search_browser,
         get_page_structure,
     )
 
@@ -401,7 +403,25 @@ def _handle_pending_browser_action(comando):
     if pending_browser_action is None:
         return False
 
-    selector, expires_at = pending_browser_action
+    if len(pending_browser_action) == 3:
+        selector, expires_at, expected_context = pending_browser_action
+    else:
+        selector, expires_at = pending_browser_action
+        expected_context = None
+    if expected_context is not None:
+        try:
+            current_context = f"{get_current_url()} | {get_page_title()}"
+        except Exception:
+            current_context = ""
+        if current_context != expected_context:
+            pending_browser_action = None
+            responder(
+                finalizar_resposta(
+                    "A página mudou antes da confirmação; a ação não foi executada."
+                ),
+                personalizar=False,
+            )
+            return True
     normalized = unicodedata.normalize("NFD", comando.casefold().strip())
     normalized = unicodedata.normalize("NFD", normalized).encode("ascii", "ignore").decode("ascii")
     normalized = normalized.strip(" \t.,!?;:")
@@ -1075,11 +1095,19 @@ def _processar_comando(comando):
             query = comando
 
         print(f"[Betty] Pesquisando: {query}")
+        from .app_logging import log_event
+        log_event("search_started", query_length=len(query))
 
-        resultados = search_web(query)
+        try:
+            resultados = search_web(query) or []
+        except Exception as error:
+            print(f"[Betty] A busca web falhou: {error}")
+            log_event("search_failed", level=40, error=str(error))
+            resultados = []
 
         if not resultados:
-            resultado = "Não encontrei resultados."
+            resultado = "Não consegui pesquisar na web agora."
+            log_event("search_empty")
             responder(resultado)
             return
 
@@ -1087,6 +1115,7 @@ def _processar_comando(comando):
             resumo = summarize_search(query, resultados)
         except RuntimeError as error:
             print(f"[Betty] Falha ao resumir a pesquisa: {error}")
+            log_event("search_summary_failed", level=40, error=str(error))
             responder(
                 finalizar_resposta(
                     "Não consegui resumir os resultados com o modelo local."
@@ -1096,6 +1125,7 @@ def _processar_comando(comando):
             return
 
         print(f"[Betty] {resumo}")
+        log_event("search_completed", result_count=len(resultados), response_length=len(resumo))
         _append_history("Betty", resumo)
         speak(resumo)
     elif acao.startswith("SAVE_MEMORY|"):
@@ -1355,28 +1385,19 @@ def _processar_comando(comando):
 
     elif acao.startswith("BROWSER_OPEN|"):
         target = acao.partition("|")[2].strip()
-        responder(
-            "Abrindo no Firefox da Betty."
-            if open_browser(target)
-            else "Não consegui abrir o Firefox da Betty."
-        )
+        responder(open_personal_site(target))
 
     elif acao.startswith("BROWSER_SEARCH|"):
         query = acao.partition("|")[2].strip()
-        if open_browser(query):
-            import time as _time
-            _time.sleep(0.5)
-            results = get_search_results()
-            if results:
-                lines = [
-                    f"{item['number']}. {item['title']} — {item['url']}"
-                    for item in results[:5]
-                ]
-                responder("Resultados: " + " ".join(lines))
-            else:
-                responder(f"Pesquisei {query} no Firefox da Betty.")
+        results = search_browser(query, max_results=5)
+        if results:
+            lines = [
+                f"{item['number']}. {item['title']} — {item['url']}"
+                for item in results[:5]
+            ]
+            responder("Resultados: " + " ".join(lines))
         else:
-            responder("Não consegui iniciar ou pesquisar no Firefox da Betty.")
+            responder("Não consegui encontrar resultados no Mojeek pelo Firefox da Betty.")
 
     elif acao.startswith("BROWSER_CLICK_TEXT|"):
         text = acao.partition("|")[2].strip()
@@ -1470,9 +1491,14 @@ def _processar_comando(comando):
 
     elif acao.startswith("BROWSER_SUBMIT|"):
         selector = acao.partition("|")[2].strip()
+        try:
+            page_context = f"{get_current_url()} | {get_page_title()}"
+        except Exception:
+            page_context = ""
         pending_browser_action = (
             selector,
             time.monotonic() + BROWSER_CONFIRMATION_SECONDS,
+            page_context,
         )
         responder(
             "Confirmar o envio pode publicar ou transmitir dados. "
@@ -1631,6 +1657,9 @@ def run():
     global battery_available, _resource_monitor, _shutdown_full_sync, _autonomy_manager
     _shutdown_full_sync = True
     _shutdown_in_progress.clear()
+    from .app_logging import configure_logging, log_event
+    configure_logging()
+    log_event("application_started")
 
     if is_android():
         from .android import run_android
@@ -1652,13 +1681,31 @@ def run():
     except Exception as error:
         print(f"[Betty] Supabase indisponível em modo local: {error}")
 
+    try:
+        from .ollama_shutdown import ensure_managed_ollama
+        if ensure_managed_ollama():
+            print("[Betty] Ollama local iniciado pela Betty; será encerrado apenas pela Betty.")
+    except Exception as error:
+        print(f"[Betty] Não foi possível verificar ou iniciar o Ollama gerenciado: {error}")
+
     def resource_shutdown(reason: str) -> None:
         global _shutdown_full_sync
+        if _shutdown_in_progress.is_set():
+            print(f"[Betty] Encerramento crítico já em andamento: {reason}")
+            return
         _shutdown_full_sync = True
         _shutdown_in_progress.set()
         print(f"[Betty] Encerramento seguro solicitado: {reason}")
+        log_event("critical_shutdown", level=40, reason=reason)
         shutdown_requested.set()
         stop_voice_listener.set()
+        try:
+            browser_was_open = bool(get_current_url())
+            close_browser()
+            if browser_was_open:
+                print("[Betty] Sessão Firefox da Betty encerrada para liberar recursos.")
+        except Exception as error:
+            print(f"[Betty] Falha ao encerrar Firefox exclusivo na proteção crítica: {error}")
         if _resource_monitor:
             _resource_monitor.stop()
         if _autonomy_manager:
@@ -1810,6 +1857,7 @@ def run():
             print(f"[Betty] Não foi possível encerrar o Ollama gerenciado: {error}")
         if _resource_monitor:
             _resource_monitor.record_shutdown_result(sync_closed)
+        log_event("application_stopped", sync_closed=sync_closed)
         print("\n[Betty] encerrada com segurança. Eu diria")
         
 

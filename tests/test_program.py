@@ -2,7 +2,12 @@ import unittest
 from unittest.mock import patch
 
 from betty.skills.application_index import create_application
-from betty.skills.program import WHATSAPP_URL, open_program
+from betty.skills.program import (
+    WHATSAPP_URL,
+    _normalize_personal_site,
+    open_personal_site,
+    open_program,
+)
 
 
 class FakeIndex:
@@ -81,6 +86,25 @@ class OpenProgramTests(unittest.TestCase):
 
         self.assertIn("mais de um aplicativo", result)
         launch.assert_not_called()
+
+    def test_personal_site_uses_indexed_firefox_without_betty_profile(self):
+        firefox = app("Firefox", r"C:\\Apps\\firefox.exe")
+        index = FakeIndex(initial=[firefox])
+        with (
+            patch("betty.skills.program.get_application_index", return_value=index),
+            patch("betty.skills.program._application_is_available", return_value=True),
+            patch("betty.skills.program._launch_application") as launch,
+        ):
+            result = open_personal_site("youtube")
+
+        self.assertIn("youtube.com", result)
+        launch.assert_called_once_with(firefox, ["https://www.youtube.com"])
+
+    def test_personal_site_accepts_generic_domain(self):
+        self.assertEqual(
+            "https://example.com",
+            _normalize_personal_site("example.com"),
+        )
 
 
 if __name__ == "__main__":

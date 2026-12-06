@@ -32,7 +32,10 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
   - Checa a bateria periodicamente
 - Proteção de recursos (`src/betty/resource_monitor.py`)
   - Monitora separadamente CPU/RAM global e da Betty e memória disponível
-  - Exige persistência do limite, usa histerese e intervalo de recuperação antes de novo alerta
+  - Eventos da aplicação e motivo de encerramentos críticos ficam em `betty.log`
+    dentro do diretório de dados, com rotação automática e até quatro cópias antigas
+  - Avisa após `BETTY_RESOURCE_ALERT_SECONDS` e só encerra após o limite persistir
+    por `BETTY_RESOURCE_CRITICAL_SECONDS`; usa histerese e intervalo de recuperação
   - Os limites podem ser ajustados com `BETTY_CPU_GLOBAL_LIMIT`,
     `BETTY_CPU_BETTY_LIMIT`, `BETTY_RAM_GLOBAL_LIMIT`,
     `BETTY_RAM_BETTY_LIMIT_PERCENT`, `BETTY_RESOURCE_ALERT_SECONDS`,

@@ -210,7 +210,8 @@ def _now():
 
 def _normalize(text):
     normalized = unicodedata.normalize("NFKD", str(text).casefold())
-    return re.sub(r"\s+", " ", normalized.encode("ascii", "ignore").decode("ascii")).strip()
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", ascii_text).strip()
 
 
 def _slug(text):
@@ -656,14 +657,51 @@ def get_knowledge(query, limit=8):
     for record in knowledge_records():
         haystack = " ".join(
             str(record.get(field, ""))
-            for field in ("subject", "description", "explanation", "applications")
+            for field in (
+                "subject", "description", "explanation", "applications",
+                "examples", "hypotheses", "opinions", "open_questions",
+            )
         )
         tokens = set(_normalize(haystack).split())
         overlap = len(terms & tokens) / max(len(terms), 1)
-        if overlap or not terms:
-            ranked.append((overlap, record.get("discovered_at", ""), record))
+        related = " ".join(str(item) for item in record.get("related_topics", []))
+        related_overlap = len(terms & set(_normalize(related).split())) / max(len(terms), 1)
+        score = overlap + related_overlap * 0.35
+        if score > 0 or not terms:
+            ranked.append((score, record.get("discovered_at", ""), record))
     ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [entry[2] for entry in ranked[:max(1, limit)]]
+
+
+def retrieve_knowledge_context(message, *, limit=4, max_chars=2400):
+    """Return only relevant persisted knowledge, with sources and epistemic labels."""
+    records = get_knowledge(message, limit=limit)
+    chunks = []
+    used = set()
+    for record in records:
+        identifier = record.get("id")
+        if identifier in used:
+            continue
+        used.add(identifier)
+        evidence = record.get("epistemic_category") or record.get("evidence_status") or "informação não confirmada"
+        chunks.append(
+            f"[Conhecimento aprendido: {record.get('subject', 'assunto')}] "
+            f"{record.get('explanation', '')}\n"
+            f"Classificação: {evidence}"
+        )
+        sources = record.get("sources", [])
+        if isinstance(sources, list) and sources:
+            source_lines = []
+            for source in sources[:4]:
+                if not isinstance(source, dict):
+                    continue
+                title = str(source.get("title") or "Fonte sem título")
+                url = str(source.get("url") or "")
+                source_lines.append(f"{title}: {url}" if url else title)
+            if source_lines:
+                chunks.append("Origem: " + " | ".join(source_lines))
+    context = "\n\n".join(chunks)
+    return context[:max(200, max_chars)].strip()
 
 
 def knowledge_learned_today():
@@ -1508,7 +1546,8 @@ class AutonomyManager:
             self._requested_mode = None
             self._requested_activity = None
             self._active_activity = None
-            self._cancel.clear()
+            if self._active is None:
+                self._cancel = threading.Event()
             self._shutdown_event.clear()
             self._save_state()
             self._ensure_thread()
@@ -1520,7 +1559,8 @@ class AutonomyManager:
             self._enabled = True
             self._paused = False
             self._disabled_by_user = False
-            self._cancel.clear()
+            if self._active is None:
+                self._cancel = threading.Event()
             self._shutdown_event.clear()
             self._save_state()
             self._ensure_thread()
@@ -1557,7 +1597,11 @@ class AutonomyManager:
         return self.status()
 
     def interrupt(self):
-        self._cancel.set()
+        with self._lock:
+            self._cancel.set()
+            active = dict(self._active) if self._active else None
+        if active:
+            self._log(f"Interrupção solicitada para a atividade ativa: {active.get('topic', '')}")
 
     def shutdown(self, *, interrupt=True):
         with self._lock:
@@ -1578,7 +1622,8 @@ class AutonomyManager:
                 self._one_shot = True
             if self._paused:
                 self._paused = False
-            self._cancel.clear()
+            if self._active is None:
+                self._cancel = threading.Event()
             self._ensure_thread()
             self._requested = True
             self._requested_owner = owner
@@ -2028,6 +2073,13 @@ class AutonomyManager:
         )
 
     def run_one(self, *, owner=None, topic=None, mode=None, activity_override=None):
+        # Every activity owns a fresh cancellation context. A previous
+        # activity is never allowed to leave its event set on the next run.
+        with self._lock:
+            if self._shutdown_event.is_set():
+                return {"status": "cancelled"}
+            activity_cancel = threading.Event()
+            self._cancel = activity_cancel
         if activity_override is None:
             activity = self.choose_activity(owner=owner, topic=topic, mode=mode)
             activity_id = str(uuid.uuid4())
@@ -2105,10 +2157,7 @@ class AutonomyManager:
                 if (
                     self._active_activity
                     and self._active_activity.get("activity_id") == activity_id
-                    and not (
-                        self._shutdown_event.is_set()
-                        and outcome == "cancelled"
-                    )
+                    and not activity_cancel.is_set()
                 ):
                     self._active_activity = None
                     try:

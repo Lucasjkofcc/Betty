@@ -46,34 +46,76 @@ def _profile_path():
         return str(Path(override).expanduser())
 
     if sys.platform.startswith("linux"):
-        return "/home/lucas/.config/mozilla/firefox/figtfezi.Betty"
+        try:
+            from ..platform import betty_data_dir
+            return str(betty_data_dir() / "firefox-profile")
+        except (ImportError, OSError):
+            return str(Path.home() / ".betty" / "firefox-profile")
     if sys.platform.startswith("win"):
         appdata = os.environ.get("APPDATA")
         if appdata:
-            return str(Path(appdata) / "Mozilla" / "Firefox" / "Profiles" / "Betty")
+            candidates = [
+                Path(appdata) / "Mozilla" / "Firefox" / "Profiles" / "Betty",
+                Path(appdata) / "betty" / "firefox-profile",
+            ]
+            for candidate in candidates:
+                if candidate.is_dir():
+                    return str(candidate)
+            return str(candidates[-1])
     if sys.platform == "darwin":
         return str(
             Path.home()
-            / "Library"
-            / "Application Support"
-            / "Firefox"
-            / "Profiles"
-            / "Betty"
+            / "Library" / "Application Support" / "Betty" / "firefox-profile"
         )
     return str(Path.home() / ".mozilla" / "firefox" / "Betty")
 
 
 PROFILE = _profile_path()
 
+SENSITIVE_ACTION_TERMS = (
+    "comprar", "buy", "checkout", "pagamento", "payment", "enviar",
+    "send", "publicar", "publish", "post", "coment", "criar conta",
+    "sign up", "signup", "register", "cadastro", "dados pessoais",
+    "personal", "configuração importante", "settings", "excluir",
+    "delete", "remover", "confirmar", "submit",
+)
+
+
+def classify_browser_action(action: str, context: str = "") -> str:
+    text = f"{action} {context}".casefold()
+    if any(term in text for term in SENSITIVE_ACTION_TERMS):
+        return "confirmation_required"
+    return "common"
+
+
+def describe_browser_action(action: str, context: str = "") -> str:
+    context_text = context.strip()
+    return (
+        f"Executar a ação específica '{action}'"
+        + (f" na página/contexto '{context_text}'" if context_text else "")
+        + "."
+    )
+
+
+def detect_captcha(context: str = "") -> bool:
+    text = (context or "").casefold()
+    return any(term in text for term in (
+        "captcha", "recaptcha", "hcaptcha", "turnstile",
+        "verificação humana", "human verification",
+        "confirme que você não é um robô",
+    ))
+
 
 class BrowserController:
-    def __init__(self, profile=None, timeout=DEFAULT_WAIT_SECONDS):
+    def __init__(self, profile=None, timeout=DEFAULT_WAIT_SECONDS, action_confirmation=None):
         self.profile = profile or PROFILE
         self.timeout = timeout
         self.driver = None
         self._search_results = []
         self._lock = threading.RLock()
         self._process_id = None
+        self.action_confirmation = action_confirmation
+        self.captcha_paused = False
 
     def _log(self, message):
         print(f"{LOG_PREFIX} {message}")
@@ -118,10 +160,13 @@ class BrowserController:
             if webdriver is None:
                 self._log("Selenium não está disponível.")
                 return False
-            if not self.profile or not Path(self.profile).is_dir():
-                self._log(f"Perfil Betty não encontrado: {self.profile}")
+            if not self.profile:
+                self._log("Perfil exclusivo da Betty não configurado.")
                 return False
             try:
+                profile_path = Path(self.profile).expanduser()
+                profile_path.mkdir(parents=True, exist_ok=True)
+                self.profile = str(profile_path)
                 options = self._new_options()
                 self.driver = webdriver.Firefox(options=options)
                 self._process_id = getattr(self.driver.service, "process", None)
@@ -154,6 +199,22 @@ class BrowserController:
     def _invalidate_results(self):
         self._search_results = []
 
+    def pause_for_captcha(self, context=""):
+        self.captcha_paused = detect_captcha(context)
+        if self.captcha_paused:
+            self._log(
+                "A página exige verificação humana (CAPTCHA). "
+                "A operação foi pausada até intervenção manual."
+            )
+        return self.captcha_paused
+
+    def resume_after_human_check(self):
+        if not self.captcha_paused:
+            return True
+        self.captcha_paused = False
+        self._log("Verificação manual concluída; operação retomada.")
+        return True
+
     def open(self, url):
         with self._lock:
             if not self.start():
@@ -185,7 +246,7 @@ class BrowserController:
             return known[value.casefold()]
         if "." in value and " " not in value:
             return "https://" + value
-        return "https://www.google.com/search?q=" + quote_plus(value)
+        return "https://www.mojeek.com/search?q=" + quote_plus(value)
 
     def back(self):
         if not self._session_alive():
@@ -418,6 +479,13 @@ class BrowserController:
             return False
 
     def submit(self, selector):
+        if callable(self.action_confirmation):
+            confirmed = self.action_confirmation(
+                "submit",
+                "Enviar o formulário pode transmitir ou publicar dados.",
+            )
+            if not confirmed:
+                return False
         element = self._find(selector)
         if element is None:
             return False
@@ -487,8 +555,40 @@ class BrowserController:
     def search_results(self, limit=10):
         if not self._session_alive():
             return []
-        candidates = self.driver.find_elements(By.XPATH,
-            "//a[.//h1 or .//h2 or .//h3][@href]")
+        mojeek_items = self.driver.find_elements(
+            By.XPATH, "//ul[contains(@class,'results-standard')]/li"
+        )
+        if mojeek_items:
+            results = []
+            seen = set()
+            for item in mojeek_items:
+                if len(results) >= limit:
+                    break
+                try:
+                    link = item.find_element(By.XPATH, ".//h2/a[@href]")
+                    href = link.get_attribute("href")
+                    title = (link.text or "").strip()
+                    if not href or not title or href in seen:
+                        continue
+                    snippet_elements = item.find_elements(
+                        By.XPATH, ".//p[contains(concat(' ', normalize-space(@class), ' '), ' s ')]"
+                    )
+                    snippet = (snippet_elements[0].text or "").strip() if snippet_elements else ""
+                    seen.add(href)
+                    results.append({
+                        "number": len(results) + 1,
+                        "title": title[:300],
+                        "url": href,
+                        "description": snippet[:1000],
+                    })
+                except (NoSuchElementException, StaleElementReferenceException, WebDriverException):
+                    continue
+            self._search_results = results
+            return results
+
+        candidates = self.driver.find_elements(
+            By.XPATH, "//a[.//h1 or .//h2 or .//h3][@href]"
+        )
         results = []
         seen = set()
         for element in candidates:
@@ -502,17 +602,54 @@ class BrowserController:
                 title = (headings[0].text if headings else element.text).strip()
                 if not title:
                     continue
+                card_text = self.driver.execute_script(
+                    "let node=arguments[0];"
+                    "for(let i=0;node&&i<8;i++,node=node.parentElement){"
+                    "const text=(node.innerText||'').trim();"
+                    "if(text.length>arguments[1].length+20&&text.length<2000)"
+                    "return text;}return arguments[0].innerText||'';",
+                    element,
+                    title,
+                ) or element.text or ""
+                description = card_text.strip()
+                if title in description:
+                    description = description.replace(title, "", 1).strip(
+                        " \n—–-:"
+                    )
                 seen.add(href)
                 results.append({
                     "number": len(results) + 1,
                     "title": title[:300],
                     "url": href,
-                    "description": "",
+                    "description": description[:1000],
                 })
             except (StaleElementReferenceException, WebDriverException):
                 continue
         self._search_results = results
         return results
+
+    def search(self, query, limit=5):
+        query = (query or "").strip()
+        if not query or not self.open(
+            "https://www.mojeek.com/search?q=" + quote_plus(query)
+        ):
+            return []
+        try:
+            self._wait().until(
+                lambda driver: driver.find_elements(
+                    By.XPATH,
+                    "//ul[contains(@class,'results-standard')]/li//h2/a[@href]",
+                )
+            )
+        except (TimeoutException, WebDriverException):
+            page = self.read_page()
+            context = f"{page.get('title', '')} {page.get('text', '')[:2000]}"
+            if detect_captcha(context):
+                self._log("Mojeek apresentou CAPTCHA; não vou tentar contorná-lo.")
+            else:
+                self._log("Mojeek não exibiu resultados de pesquisa.")
+            return []
+        return self.search_results(limit=max(1, min(int(limit), 10)))
 
     def open_result(self, number):
         try:
@@ -658,6 +795,24 @@ def get_links(limit=50):
 
 def get_search_results(limit=10):
     return controller.search_results(limit)
+
+
+def search_browser(query, max_results=5):
+    """Search Mojeek in the managed Firefox session and cache result links."""
+    return controller.search(query, limit=max_results)
+
+
+def search_web(query, max_results=5):
+    """Search via the managed Firefox session and normalize its results."""
+    results = search_browser(query, max_results=max_results)
+    return [
+        {
+            "title": result["title"],
+            "url": result["url"],
+            "snippet": result["description"],
+        }
+        for result in results
+    ]
 
 
 def get_page_structure():
