@@ -10,26 +10,35 @@ from itertools import chain
 
 import numpy as np
 import soundfile as sf
-from kokoro import KPipeline
 import warnings
 import logging
 
 from .media import pausar_temporario, retomar_temporario
+from .tts_state import audio_queue, is_speaking
 os.environ["PYTHONWARNINGS"] = "ignore"
 
 VOICE = "pf_dora"
 SAMPLE_RATE = 24000
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
-audio_queue = queue.Queue()
-is_speaking = threading.Event()
-
 warnings.filterwarnings("ignore")
-# Carrega o modelo uma vez, usando a CPU.
-pipeline = KPipeline(
-    lang_code="p",
-    repo_id="hexgrad/Kokoro-82M",
-    device="cpu",
-)
+pipeline = None
+_pipeline_lock = threading.Lock()
+
+
+def _get_pipeline():
+    """Load Kokoro on the first speech request instead of at app startup."""
+    global pipeline
+    if pipeline is None:
+        with _pipeline_lock:
+            if pipeline is None:
+                from kokoro import KPipeline
+
+                pipeline = KPipeline(
+                    lang_code="p",
+                    repo_id="hexgrad/Kokoro-82M",
+                    device="cpu",
+                )
+    return pipeline
 
 
 def clean_text(text: str) -> str:
@@ -66,7 +75,7 @@ def generate_audio_chunks(text: str) -> Iterator[np.ndarray]:
         "…": 0.80,
     }
 
-    for graphemes, _, audio in pipeline(text, voice=VOICE, speed=1):
+    for graphemes, _, audio in _get_pipeline()(text, voice=VOICE, speed=1):
         if hasattr(audio, "cpu"):
             audio = audio.cpu().numpy()
 

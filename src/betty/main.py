@@ -7,6 +7,7 @@ import re
 import unicodedata
 import sqlite3
 import getpass
+import signal
 from .platform import is_android
 
 if is_android():
@@ -65,11 +66,11 @@ else:
         WhatsAppError,
         add_contact,
         remove_contact,
-        resolve_contact,
         prepare_whatsapp_message,
         open_whatsapp_url,
         send_whatsapp_prepared,
         whatsapp_status,
+        search_whatsapp_contacts,
         media_status,
         media_play,
         media_pause,
@@ -107,7 +108,7 @@ else:
 
 # Importamos o is_speaking para sincronização apenas no desktop.
 if not is_android():
-    from .skills.tts import is_speaking
+    from .skills.tts_state import is_speaking
 
 from .qwen import (
     analyze_screen,
@@ -543,6 +544,95 @@ def _handle_session_feature_command(comando):
     return False
 
 
+def _handle_natural_whatsapp_command(comando):
+    """Handle simple send-message phrases without asking the model to route them."""
+    global pending_whatsapp_action
+
+    match = re.match(
+        r"^\s*(?:por favor\s+)?(?:manda(?:r)?|mande|envia(?:r)?|envie)\s+(.+?)\s+"
+        r"(?:(?:para|pra)\s+(?:(?:o|a)\s+)?|pro\s+)(.+?)"
+        r"(?:\s+(?:no|na)\s+whatsapp)?\s*[.!?]*\s*$",
+        comando,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return False
+    message, contact = (part.strip() for part in match.groups())
+    if not message or not contact:
+        return False
+
+    try:
+        prepared = prepare_whatsapp_message(contact, message)
+    except WhatsAppError as error:
+        responder(str(error), personalizar=False)
+        return True
+    if prepared.get("status") == "ambiguous":
+        responder(
+            "Há mais de um contato possível: "
+            + ", ".join(prepared["contacts"])
+            + ". Diga o nome completo.",
+            personalizar=False,
+        )
+        return True
+
+    pending_whatsapp_action = (
+        prepared,
+        time.monotonic() + WHATSAPP_CONFIRMATION_SECONDS,
+    )
+    responder(
+        f"Vou preparar para {prepared['contact']}: '{prepared['message']}'. "
+        "Posso abrir o WhatsApp?",
+        personalizar=False,
+    )
+    return True
+
+
+def _autonomy_action_matches_request(acao, comando):
+    normalized = _normalize_feature_command(comando)
+    stop_verbs = r"(?:desativ\w*|deslig\w*|pare|parar|stop|disable)"
+    pause_verbs = r"(?:pause|pausar|pare|parar|interromp\w*)"
+    resume_verbs = r"(?:retome|retoma|retomar|continue|continua|continuar|resume|resumir)"
+    subjects = r"(?:autonomia|estudos?|atividades? autonomas?)"
+
+    if acao == "AUTONOMY_STOP":
+        return bool(
+            re.search(rf"\b{stop_verbs}\b.{{0,40}}\b{subjects}\b", normalized)
+            or re.search(rf"\b{subjects}\b.{{0,40}}\b{stop_verbs}\b", normalized)
+            or re.search(r"\bpare suas atividades\b", normalized)
+        )
+    if acao == "AUTONOMY_PAUSE":
+        return bool(
+            re.search(rf"\b{pause_verbs}\b.{{0,40}}\b{subjects}\b", normalized)
+            or re.search(rf"\b{subjects}\b.{{0,40}}\b{pause_verbs}\b", normalized)
+            or re.search(r"\bpare suas atividades\b", normalized)
+        )
+    if acao == "AUTONOMY_RESUME":
+        return bool(
+            re.search(rf"\b{resume_verbs}\b.{{0,40}}\b{subjects}\b", normalized)
+            or re.search(rf"\b{subjects}\b.{{0,40}}\b{resume_verbs}\b", normalized)
+        )
+    if acao == "AUTONOMY_DO_ONE":
+        return bool(
+            re.search(r"\bfa[cç]a algo interessante\b|\bescolh\w* algo\b", normalized)
+            or re.search(r"\b(?:estude|estuda|aprenda|aprende)\b", normalized)
+        )
+    if acao == "AUTONOMY_LUCAS_SEARCH":
+        return bool(
+            re.search(r"\b(?:pesquise|pesquisar|procure|procurar|busque|buscar)\b", normalized)
+            and re.search(r"\b(?:interesse|interesses|assunto|tema)\b", normalized)
+        )
+    if acao == "AUTONOMY_GITHUB_SEARCH":
+        return bool(
+            re.search(r"\bgithub\b", normalized)
+            and re.search(r"\b(?:projeto|projetos|procure|buscar|busque|pesquise)\b", normalized)
+        )
+    if acao.startswith("AUTONOMY_LEARN|"):
+        return bool(
+            re.search(r"\b(?:aprenda|aprender|estude|estudar|pesquise|pesquisar)\b", normalized)
+        )
+    return False
+
+
 def _processar_comando(comando):
     global modo_voz, pending_critical_action, pending_whatsapp_action, pending_browser_action
     if _shutdown_in_progress.is_set():
@@ -562,6 +652,8 @@ def _processar_comando(comando):
     if _handle_pending_browser_action(comando):
         return
     if _handle_session_feature_command(comando):
+        return
+    if _handle_natural_whatsapp_command(comando):
         return
 
     normalized_sync = _normalize_feature_command(comando)
@@ -780,6 +872,24 @@ def _processar_comando(comando):
                     personalizar=False,
                 )
                 return
+
+    autonomy_side_effect = (
+        acao in {
+            "AUTONOMY_DO_ONE",
+            "AUTONOMY_PAUSE",
+            "AUTONOMY_RESUME",
+            "AUTONOMY_STOP",
+            "AUTONOMY_LUCAS_SEARCH",
+            "AUTONOMY_GITHUB_SEARCH",
+        }
+        or acao.startswith("AUTONOMY_LEARN|")
+    )
+    if autonomy_side_effect and not _autonomy_action_matches_request(acao, comando):
+        responder(
+            "Não alterei nem iniciei a autonomia: esse comando não pediu isso claramente.",
+            personalizar=False,
+        )
+        return
 
     #print(f"[Betty] IA: {acao!r}")
 
@@ -1007,20 +1117,15 @@ def _processar_comando(comando):
 
     elif acao.startswith("WHATSAPP_FIND_CONTACT|"):
         name = acao.partition("|")[2].strip()
-        matches = resolve_contact(name)
+        try:
+            matches = search_whatsapp_contacts(name)
+        except WhatsAppError as error:
+            responder(f"Não consegui pesquisar no WhatsApp Web: {error}")
+            return
         if not matches:
-            responder(
-                f"Não encontrei um contato chamado {name}. "
-                "Informe o nome e o telefone para cadastrar."
-            )
-        elif len(matches) > 1:
-            responder(
-                "Encontrei contatos semelhantes: "
-                + ", ".join(match["name"] for match in matches)
-                + ". Diga o nome completo."
-            )
+            responder(f"Não encontrei {name} nos contatos/conversas do WhatsApp Web.")
         else:
-            responder(f"Contato encontrado: {matches[0]['name']}.")
+            responder(f"Primeiro contato encontrado no WhatsApp: {matches[0]}.")
 
     elif acao.startswith("WHATSAPP_ADD_CONTACT|"):
         _, name, phone = acao.split("|", 2)
@@ -1666,6 +1771,17 @@ def run():
         run_android()
         return
 
+    keyboard_shutdown = False
+    original_sigint_handler = signal.getsignal(signal.SIGINT)
+
+    # Expose text input immediately; optional services can take time to start.
+    text_input_thread = threading.Thread(
+        target=_read_text_commands,
+        name="betty-text-input",
+        daemon=True,
+    )
+    text_input_thread.start()
+
     try:
         initialize_application_index()
     except (OSError, RuntimeError, sqlite3.Error) as error:
@@ -1795,12 +1911,6 @@ def run():
     )
     reminder_thread.start()
 
-    text_input_thread = threading.Thread(
-        target=_read_text_commands,
-        daemon=True,
-    )
-    text_input_thread.start()
-
     try:
         while True:
             if shutdown_requested.is_set():
@@ -1809,7 +1919,11 @@ def run():
             time.sleep(0.1) # Cpu friendly
 
     except KeyboardInterrupt:
+        keyboard_shutdown = True
+        _shutdown_full_sync = False
         shutdown_requested.set()
+        # One Ctrl+C starts shutdown; later Ctrl+C presses must not abort cleanup.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
     finally:
         shutdown_requested.set()
         stop_voice_listener.set()
@@ -1836,6 +1950,8 @@ def run():
                 0.0,
                 float(__import__("os").environ.get("BETTY_SYNC_SHUTDOWN_TIMEOUT_SECONDS", "8")),
             )
+            if keyboard_shutdown:
+                sync_timeout = min(sync_timeout, 2.0)
             sync_closed = shutdown_sync(
                 timeout=sync_timeout,
                 full_sync=_shutdown_full_sync,
@@ -1859,6 +1975,8 @@ def run():
             _resource_monitor.record_shutdown_result(sync_closed)
         log_event("application_stopped", sync_closed=sync_closed)
         print("\n[Betty] encerrada com segurança. Eu diria")
+        if keyboard_shutdown:
+            signal.signal(signal.SIGINT, original_sigint_handler)
         
 
 if __name__ == "__main__":

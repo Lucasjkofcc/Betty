@@ -2,7 +2,6 @@ import os
 import shutil
 import sqlite3
 import subprocess
-from collections import Counter
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -103,21 +102,6 @@ def _launch_application(application: Application, arguments: list[str]) -> None:
     )
 
 
-def _format_ambiguous(program: str, applications: list[Application]) -> str:
-    counts = Counter(application.name.casefold() for application in applications)
-    labels = []
-    for application in applications[:5]:
-        name = application.name
-        if counts[name.casefold()] > 1:
-            name = f"{name} ({Path(application.command[0]).name})"
-        labels.append(name)
-    names = ", ".join(labels)
-    return (
-        f"Encontrei mais de um aplicativo para {program}: {names}. "
-        "Diga o nome completo do aplicativo."
-    )
-
-
 def open_program(program: str) -> str:
     program = program.strip()
     is_whatsapp = program.casefold() == "whatsapp"
@@ -132,7 +116,8 @@ def open_program(program: str) -> str:
         if not applications:
             return f"Não encontrei o aplicativo {program} instalado."
         if len(applications) > 1:
-            return _format_ambiguous(program, applications)
+            names = ", ".join(application.name for application in applications[:5])
+            return f"Encontrei mais de um aplicativo para {program}: {names}."
 
         application = applications[0]
         if not _application_is_available(application):
@@ -140,8 +125,6 @@ def open_program(program: str) -> str:
             applications = index.discover_targeted(target)
             if not applications:
                 return f"Não encontrei o aplicativo {program} instalado."
-            if len(applications) > 1:
-                return _format_ambiguous(program, applications)
             application = applications[0]
             if not _application_is_available(application):
                 index.remove(application.app_id)
@@ -163,8 +146,6 @@ def open_personal_site(site: str) -> str:
             applications = index.discover_targeted("firefox")
         if not applications:
             return "Não encontrei o Firefox instalado."
-        if len(applications) > 1:
-            return _format_ambiguous("Firefox", applications)
 
         application = applications[0]
         if not _application_is_available(application):
@@ -172,8 +153,6 @@ def open_personal_site(site: str) -> str:
             applications = index.discover_targeted("firefox")
             if not applications or not _application_is_available(applications[0]):
                 return "Não encontrei o Firefox instalado."
-            if len(applications) > 1:
-                return _format_ambiguous("Firefox", applications)
             application = applications[0]
 
         # Sem -profile: o Firefox usa o perfil normal do usuário, ao contrário

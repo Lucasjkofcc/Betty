@@ -279,11 +279,14 @@ O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo
 - Cadastrar nomes e telefones em `whatsapp_contacts.json` continua sendo opcional
   para recursos antigos ou apelidos personalizados; esse cadastro não é usado
   para decidir números no envio automático.
-- A integração usa Chrome, Chromium ou Edge no Linux/Windows por DevTools
-  Protocol. Ela não usa API oficial paga, não salva senha e não contorna login.
-- O WhatsApp Web precisa estar autenticado no perfil usado pela Betty.
-  Configure `BETTY_WHATSAPP_BROWSER` com o executável do navegador ou
-  `BETTY_WHATSAPP_PROFILE` com o diretório de perfil, se necessário.
+- A integração usa a sessão Firefox gerenciada pela Betty e o perfil separado
+  definido em `BETTY_FIREFOX_PROFILE` (ou o perfil Betty padrão). Entre no
+  WhatsApp Web uma vez nessa sessão; o login e os contatos ficam salvos ali.
+  Esse perfil separado permite manter o seu Firefox pessoal aberto ao mesmo
+  tempo.
+- A busca procura primeiro nas conversas e, se necessário, abre “Nova conversa”
+  para localizar contatos pelo nome, sem exigir cadastro manual de números. A
+  Betty não usa API paga nem contorna o login do WhatsApp.
 - A Betty busca o nome do contato pela interface, evita seleções ambíguas,
   prepara a mensagem e exige confirmação. Após confirmar, ela clica no botão
   de envio e só anuncia sucesso quando a mensagem aparece na conversa.
@@ -308,6 +311,7 @@ O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo
   - Procura o aplicativo pelo nome no `PATH` e nas listas/locais de aplicativos instalados do sistema
   - Mantém um catálogo SQLite no cache do usuário, carregado na inicialização; mudanças nos diretórios monitorados acionam atualização incremental e uma reconciliação periódica remove entradas obsoletas
   - Se o nome não estiver no catálogo, faz uma busca direcionada nas fontes nativas antes de informar que não encontrou o aplicativo
+  - Se houver várias entradas com o mesmo nome, abre a primeira encontrada
   - `open_program("whatsapp")` abre `https://web.whatsapp.com` no Firefox
 
 - `open_steam_game(game)`
@@ -349,11 +353,11 @@ O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo
 
 ### 13. Controle do Firefox
 
-- O Firefox da Betty usa Selenium com o perfil exclusivo configurado por
-  `BETTY_FIREFOX_PROFILE`. Por padrão no Linux, usa
-  `/home/lucas/.config/mozilla/firefox/figtfezi.Betty`.
-- Cada instância usa `-no-remote` no Linux e não reutiliza o perfil
-  `default-release` do usuário.
+- O Firefox da Betty usa Selenium com o perfil separado configurado por
+  `BETTY_FIREFOX_PROFILE`. No Linux, sem essa variável, usa
+  `~/.local/share/Betty/firefox-profile`.
+- Como o perfil é separado, o seu Firefox pessoal pode continuar aberto ao
+  mesmo tempo. Faça login no WhatsApp Web uma vez no Firefox da Betty.
 - O navegador inicia sob demanda, mantém uma única sessão gerenciada pela
   Betty e é encerrado junto com o processo da Betty.
 - Comandos incluem abrir sites, pesquisar, voltar, avançar, atualizar, criar

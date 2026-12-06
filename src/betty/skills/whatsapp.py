@@ -15,6 +15,10 @@ from websockets.sync.client import connect
 
 CONTACTS_FILE = Path("whatsapp_contacts.json")
 CDP_PORT = 9222
+FIRST_CONTACT_SELECTOR = (
+    "div.x1g42fcv:nth-child(2) > div:nth-child(1) > div:nth-child(1) > "
+    "div:nth-child(1) > div:nth-child(2)"
+)
 _lock = threading.RLock()
 
 
@@ -184,6 +188,45 @@ def _cdp_pages() -> list[dict]:
 
 
 def _ensure_whatsapp_browser() -> dict:
+    # Reuse Betty's managed Firefox session and profile so WhatsApp Web can
+    # keep its existing login and contacts. Do not launch a separate Chromium.
+    try:
+        from .browser import controller
+
+        if not controller.start() or controller.driver is None:
+            raise WhatsAppError(
+                "Não consegui iniciar o Firefox da Betty. Verifique o perfil configurado em BETTY_FIREFOX_PROFILE."
+            )
+        driver = controller.driver
+        current_handle = driver.current_window_handle
+        whatsapp_handle = None
+        for handle in driver.window_handles:
+            driver.switch_to.window(handle)
+            if "web.whatsapp.com" in driver.current_url:
+                whatsapp_handle = handle
+                break
+        if whatsapp_handle is None:
+            driver.switch_to.window(current_handle)
+            if not controller.new_tab("https://web.whatsapp.com"):
+                raise WhatsAppError("Não consegui abrir uma aba no Firefox da Betty.")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            current_url = driver.current_url or ""
+            if "web.whatsapp.com" in current_url:
+                return {"backend": "selenium", "driver": driver}
+            time.sleep(0.25)
+        raise WhatsAppError(
+            "O Firefox abriu, mas não chegou ao WhatsApp Web. "
+            f"A aba atual está em {driver.current_url or 'uma página vazia'}."
+        )
+    except WhatsAppError:
+        raise
+    except Exception as error:
+        raise WhatsAppError("Não consegui acessar o Firefox da Betty.") from error
+
+
+def _ensure_whatsapp_chromium_browser() -> dict:
+    """Legacy Chromium launcher retained for compatibility with older callers."""
     pages = _cdp_pages()
     for page in pages:
         url = page.get("url", "")
@@ -230,6 +273,14 @@ def _ensure_whatsapp_browser() -> dict:
 
 
 def _cdp_evaluate(page: dict, expression: str, *, timeout: float = 8) -> object:
+    if page.get("backend") == "selenium":
+        try:
+            return page["driver"].execute_script(f"return {expression}")
+        except Exception as error:
+            raise WhatsAppError(
+                "Não foi possível consultar a página do WhatsApp no Firefox."
+            ) from error
+
     websocket_url = page.get("webSocketDebuggerUrl")
     if not isinstance(websocket_url, str) or not websocket_url:
         raise WhatsAppError("A página do WhatsApp não oferece automação.")
@@ -276,11 +327,48 @@ def _cdp_evaluate(page: dict, expression: str, *, timeout: float = 8) -> object:
         raise WhatsAppError("Não foi possível comunicar com o WhatsApp Web.") from error
 
 
+def _press_message_enter(page: dict) -> bool:
+    """Send the prepared message with the Enter key in the compose field."""
+    if page.get("backend") == "selenium":
+        try:
+            field = page["driver"].find_element(
+                "css selector",
+                "footer .selectable-text, footer [contenteditable='true']",
+            )
+            field.send_keys("\n")
+            return True
+        except Exception as error:
+            raise WhatsAppError(
+                "Não consegui pressionar Enter na caixa de mensagem do WhatsApp."
+            ) from error
+
+    script = """
+() => {
+  const field = document.querySelector('footer .selectable-text') ||
+    document.querySelector('footer [contenteditable="true"]');
+  if (!field) return {status:"missing-compose"};
+  field.focus();
+  field.dispatchEvent(new KeyboardEvent('keydown', {
+    key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true
+  }));
+  field.dispatchEvent(new KeyboardEvent('keyup', {
+    key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true
+  }));
+  return {status:"clicked"};
+}
+"""
+    result = _cdp_evaluate(page, f"({script})()")
+    if not isinstance(result, dict) or result.get("status") != "clicked":
+        return False
+    return True
+
+
 def _wait_for_search(page: dict) -> None:
     script = """
 () => Boolean(
   document.querySelector('[data-testid=\"chat-list-search\"]') ||
   document.querySelector('[data-testid=\"chat-list-search-container\"] input[role=\"textbox\"]') ||
+  document.getElementById(\"*r_d*\") ||
   document.querySelector('input[role=\"textbox\"][data-tab=\"3\"]') ||
   document.querySelector('input[placeholder*=\"Pesquisar\"]') ||
   document.querySelector('input[aria-label*=\"Pesquisar\"]') ||
@@ -307,22 +395,95 @@ def _wait_for_search(page: dict) -> None:
     )
 
 
-def _search_native_contacts(contact_name: str) -> list[dict]:
-    page = _ensure_whatsapp_browser()
-    _wait_for_search(page)
+def _wait_for_conversation_composer(page: dict, timeout: float = 12) -> None:
+    script = """
+() => {
+  const field = document.querySelector('[data-testid="conversation-compose-box-input"]') ||
+    document.querySelector('footer [contenteditable="true"]');
+  return Boolean(field && field.isConnected && field.getClientRects().length);
+}
+"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if _cdp_evaluate(page, f"({script})()", timeout=3):
+                return
+        except WhatsAppError:
+            pass
+        time.sleep(0.25)
+    raise WhatsAppError(
+        "O contato não abriu uma conversa. Não digitei a mensagem no campo de busca."
+    )
 
+
+def _filter_contact_matches(raw: list[dict], contact_name: str, source: str) -> list[dict]:
+    query = contact_name.casefold().strip()
+    matches = []
+    seen = set()
+    for candidate in raw:
+        name = str(candidate.get("name", "")).strip()
+        key = name.casefold()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        candidate = {**candidate, "name": name, "source": source}
+        if key == query or query in key or key in query:
+            matches.append(candidate)
+    return matches
+
+
+def _search_contact_picker(page: dict, contact_name: str) -> list[dict]:
+    """Search the WhatsApp new-chat contact picker, including contacts without chats."""
     name_json = json.dumps(contact_name, ensure_ascii=False)
+    open_script = """
+() => {
+  const popup = document.querySelector('[data-testid="new-chat-modal"]') ||
+    document.querySelector('[data-testid="new-chat-screen"]') ||
+    document.querySelector('[role="dialog"]') ||
+    document.querySelector('[id="*r_d*"]')?.closest('[role="dialog"]');
+  if (popup) return true;
+  const button = document.querySelector('[data-testid="chatlist-header-new-chat"]') ||
+    document.querySelector('button[aria-label*="Nova conversa"]') ||
+    document.querySelector('button[aria-label*="New chat"]') ||
+    document.querySelector('[title*="Nova conversa"]') ||
+    document.querySelector('[title*="New chat"]') ||
+    document.querySelector('[data-icon="new-chat-outline"]') ||
+    document.querySelector('[data-icon="new-chat"]') ||
+    Array.from(document.querySelectorAll('button, [role="button"]')).find(element =>
+      /nova conversa|new chat/i.test(
+        `${element.getAttribute('aria-label') || ''} ${element.title || ''} ${element.innerText || ''}`
+      )
+    );
+  if (!button) return false;
+  button.click();
+  return true;
+}
+"""
+    if not _cdp_evaluate(page, f"({open_script})()", timeout=5):
+        raise WhatsAppError("Não encontrei o botão de nova conversa no WhatsApp Web.")
+
     search_script = f"""
 () => {{
+  const popup = document.querySelector('[data-testid=\"new-chat-modal\"]') ||
+    document.querySelector('[data-testid=\"new-chat-screen\"]') ||
+    document.querySelector('[role=\"dialog\"]');
+  const roots = popup ? [popup, document] : [document];
+  let search = null;
+  for (const root of roots) {{
+    search = root.querySelector('[id="*r_d*"]') ||
+      root.querySelector('input[placeholder*="Pesquisar nome"]') ||
+      root.querySelector('input[aria-label*="Pesquisar nome"]') ||
+      root.querySelector('input[placeholder*="Search name"]') ||
+      root.querySelector('input[aria-label*="Search name"]') ||
+      root.querySelector('input[placeholder*="número"]') ||
+      root.querySelector('input[placeholder*="number"]') ||
+      root.querySelector('[contenteditable="true"][role="textbox"]') ||
+      root.querySelector('input[role="textbox"]') ||
+      root.querySelector('[id="*r_d*"]');
+    if (search) break;
+  }}
+  if (!search) return {{status:"missing-search"}};
   const name = {name_json};
-  const search = document.querySelector('[data-testid=\"chat-list-search\"]') ||
-    document.querySelector('[data-testid=\"chat-list-search-container\"] input[role=\"textbox\"]') ||
-    document.querySelector('input[role=\"textbox\"][data-tab=\"3\"]') ||
-    document.querySelector('input[placeholder*=\"Pesquisar\"]') ||
-    document.querySelector('input[aria-label*=\"Pesquisar\"]') ||
-    document.querySelector('[contenteditable=\"true\"][data-tab=\"3\"]') ||
-    document.querySelector('[role=\"textbox\"][contenteditable=\"true\"]');
-  if (!search) return {{status:\"missing-search\"}};
   search.focus();
   if (search instanceof HTMLInputElement || search instanceof HTMLTextAreaElement) {{
     const prototype = search instanceof HTMLInputElement
@@ -335,7 +496,77 @@ def _search_native_contacts(contact_name: str) -> list[dict]:
     search.dispatchEvent(new Event('change', {{bubbles:true}}));
   }} else {{
     search.textContent = '';
-    search.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'deleteContent'}}));
+    document.execCommand('insertText', false, name);
+    search.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'insertText', data:name}}));
+  }}
+  return {{status:"searched"}};
+}}
+"""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        search_result = _cdp_evaluate(page, f"({search_script})()", timeout=5)
+        if isinstance(search_result, dict) and search_result.get("status") == "searched":
+            break
+        time.sleep(0.25)
+    else:
+        return []
+
+    time.sleep(1.0)
+    selector_json = json.dumps(FIRST_CONTACT_SELECTOR)
+    candidates_script = f"""
+() => {{
+  const popup = document.querySelector('[data-testid=\"new-chat-modal\"]') ||
+    document.querySelector('[data-testid=\"new-chat-screen\"]') ||
+    document.querySelector('[role=\"dialog\"]') || document;
+  const rows = Array.from(popup.querySelectorAll(
+    '[data-testid=\"cell-frame-container\"], [data-testid*=\"contact\"], [role=\"row\"], [role=\"listitem\"]'
+  )).filter(row => row.innerText && row.innerText.trim());
+  const direct = document.querySelector({selector_json});
+  const directRow = direct && (
+    direct.closest('[data-testid=\"cell-frame-container\"], [role=\"row\"], [role=\"listitem\"]') || direct
+  );
+  if (directRow && !rows.includes(directRow)) rows.unshift(directRow);
+  return rows.map((row, index) => {{
+    const heading = row.querySelector('[data-testid=\"cell-frame-title\"]') ||
+      row.querySelector('[dir=\"auto\"]');
+    const name = heading ? heading.innerText.trim() : row.innerText.trim().split('\\n')[0];
+    return {{index, name, text:row.innerText.trim()}};
+  }}).slice(0, 30);
+}}
+"""
+    raw = _cdp_evaluate(page, f"({candidates_script})()", timeout=5)
+    if not isinstance(raw, list):
+        return []
+    return _filter_contact_matches(raw, contact_name, "contacts_picker")
+
+
+def _search_native_contacts(contact_name: str) -> list[dict]:
+    page = _ensure_whatsapp_browser()
+    _wait_for_search(page)
+
+    name_json = json.dumps(contact_name, ensure_ascii=False)
+    search_script = f"""
+() => {{
+  const name = {name_json};
+  const search = document.querySelector('[data-testid=\"chat-list-search\"]') ||
+    document.querySelector('[data-testid=\"chat-list-search-container\"] input[role=\"textbox\"]') ||
+    document.getElementById(\"*r_d*\") ||
+    document.querySelector('input[role=\"textbox\"][data-tab=\"3\"]') ||
+    document.querySelector('input[placeholder*=\"Pesquisar\"]') ||
+    document.querySelector('input[aria-label*=\"Pesquisar\"]') ||
+    document.querySelector('[contenteditable=\"true\"][data-tab=\"3\"]') ||
+    document.querySelector('[role=\"textbox\"][contenteditable=\"true\"]');
+  if (!search) return {{status:\"missing-search\"}};
+  search.focus();
+  if (search instanceof HTMLInputElement || search instanceof HTMLTextAreaElement) {{
+    const prototype = search instanceof HTMLInputElement
+      ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(prototype, 'value').set;
+    setter.call(search, name);
+    search.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'insertText', data:name}}));
+    search.dispatchEvent(new Event('change', {{bubbles:true}}));
+  }} else {{
+    search.textContent = '';
     document.execCommand('insertText', false, name);
     search.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'insertText', data:name}}));
   }}
@@ -347,115 +578,133 @@ def _search_native_contacts(contact_name: str) -> list[dict]:
         raise WhatsAppError("Não encontrei o campo de busca do WhatsApp.")
     time.sleep(1.5)
 
-    candidates_script = """
-() => {
+    selector_json = json.dumps(FIRST_CONTACT_SELECTOR)
+    candidates_script = f"""
+() => {{
   const chatList = document.querySelector('[data-testid=\"chat-list\"]');
   const rows = Array.from(chatList
     ? chatList.querySelectorAll('[role=\"row\"]')
     : document.querySelectorAll('[data-testid=\"cell-frame-container\"], [role=\"row\"], [role=\"listitem\"]')
   ).filter(row => row.innerText && row.innerText.trim());
-  return rows.map((row, index) => {
-    const heading = row.querySelector('[data-testid=\"cell-frame-title\"]') ||
-      row.querySelector('[dir=\"auto\"]');
+  const firstResult = document.querySelector({selector_json});
+  const firstResultRow = firstResult && (
+    firstResult.closest('[role=\"row\"], [data-testid=\"cell-frame-container\"]') || firstResult
+  );
+  if (firstResultRow && !rows.includes(firstResultRow)) rows.unshift(firstResultRow);
+  return rows.map((row, index) => {{
+    const heading = row.querySelector('[data-testid=\"cell-frame-title\"]') || row.querySelector('[dir=\"auto\"]');
     const name = heading ? heading.innerText.trim() : row.innerText.trim().split('\\n')[0];
-    return {index, name, text: row.innerText.trim()};
-  }).slice(0, 12);
-}
+    return {{index, name, text:row.innerText.trim()}};
+  }}).slice(0, 12);
+}}
 """
     raw = _cdp_evaluate(page, f"({candidates_script})()", timeout=5)
-    if not isinstance(raw, list):
-        return []
-
-    query = contact_name.casefold().strip()
-    exact = []
-    partial = []
-    seen = set()
-    for candidate in raw:
-        name = str(candidate.get("name", "")).strip()
-        key = name.casefold()
-        if not name or key in seen:
-            continue
-        seen.add(key)
-        if key == query:
-            exact.append(candidate)
-        elif query in key or key in query:
-            partial.append(candidate)
-    return exact or partial
+    matches = _filter_contact_matches(raw if isinstance(raw, list) else [], contact_name, "chat_list")
+    return matches or _search_contact_picker(page, contact_name)
 
 
-def _prepare_native_conversation(contact_name: str, message: str) -> dict:
-    page = _ensure_whatsapp_browser()
-    candidate_script = """
-() => {
-  const chatList = document.querySelector('[data-testid=\"chat-list\"]');
-  const rows = Array.from(chatList
-    ? chatList.querySelectorAll('[role=\"row\"]')
-    : document.querySelectorAll('[data-testid=\"cell-frame-container\"], [role=\"row\"], [role=\"listitem\"]')
-  ).filter(row => row.innerText && row.innerText.trim());
-  return rows.map((row, index) => {
-    const heading = row.querySelector('[data-testid=\"cell-frame-title\"]') ||
-      row.querySelector('[dir=\"auto\"]');
-    const name = heading ? heading.innerText.trim() : row.innerText.trim().split('\\n')[0];
-    return {index, name};
-  }).slice(0, 12);
-}
-"""
-    candidates = _cdp_evaluate(page, f"({candidate_script})()", timeout=5)
-    if not isinstance(candidates, list):
-        candidates = []
-
-    query = contact_name.casefold().strip()
-    matches = [
-        candidate
-        for candidate in candidates
-        if str(candidate.get("name", "")).strip().casefold() == query
-        or query in str(candidate.get("name", "")).strip().casefold()
-    ]
-    if len(matches) != 1:
-        if not matches:
-            raise WhatsAppError(f"O WhatsApp não encontrou o contato {contact_name}.")
-        raise WhatsAppError(
-            f"Encontrei contatos semelhantes a {contact_name}; informe o nome completo."
-        )
-
-    index = int(matches[0]["index"])
-    click_script = f"""
+def _open_contact_picker_result(page: dict, index: int) -> bool:
+    selector_json = json.dumps(FIRST_CONTACT_SELECTOR)
+    script = f"""
 () => {{
-  const rows = Array.from(document.querySelectorAll(
-    '[data-testid=\"chat-list\"] [role=\"row\"]'
+  const popup = document.querySelector('[data-testid=\"new-chat-modal\"]') ||
+    document.querySelector('[data-testid=\"new-chat-screen\"]') ||
+    document.querySelector('[role=\"dialog\"]') || document;
+  const rows = Array.from(popup.querySelectorAll(
+    '[data-testid=\"cell-frame-container\"], [data-testid*=\"contact\"], [role=\"row\"], [role=\"listitem\"]'
   )).filter(row => row.innerText && row.innerText.trim());
-  const fallbackRows = rows.length ? rows : Array.from(document.querySelectorAll(
-  '[data-testid=\"cell-frame-container\"], [role=\"row\"], [role=\"listitem\"]'
-  )).filter(row => row.innerText && row.innerText.trim());
-  const row = fallbackRows[{index}];
+  const direct = document.querySelector({selector_json});
+  const directRow = direct && (
+    direct.closest('[data-testid=\"cell-frame-container\"], [role=\"row\"], [role=\"listitem\"]') || direct
+  );
+  if (directRow && !rows.includes(directRow)) rows.unshift(directRow);
+  const row = rows[{index}];
   if (!row) return false;
   row.click();
   return true;
 }}
 """
-    if not _cdp_evaluate(page, f"({click_script})()", timeout=5):
-        raise WhatsAppError("Não consegui abrir a conversa encontrada no WhatsApp.")
-    time.sleep(0.8)
+    return bool(_cdp_evaluate(page, f"({script})()", timeout=5))
+
+
+def _prepare_native_conversation(
+    contact_name: str,
+    message: str,
+    *,
+    source: str = "chat_list",
+    selected_result: dict | None = None,
+) -> dict:
+    page = _ensure_whatsapp_browser()
+    if source == "contacts_picker":
+        result = selected_result
+        if result is None:
+            matches = _search_contact_picker(page, contact_name)
+            result = matches[0] if matches else None
+        if result is None:
+            raise WhatsAppError(f"O WhatsApp não encontrou o contato {contact_name}.")
+        contact = str(result["name"])
+        if not _open_contact_picker_result(page, int(result["index"])):
+            raise WhatsAppError("Não consegui abrir o contato escolhido no WhatsApp.")
+    else:
+        result = selected_result
+        if result is None:
+            matches = _search_native_contacts(contact_name)
+            result = matches[0] if matches else None
+        if result is None:
+            raise WhatsAppError(f"O WhatsApp não encontrou o contato {contact_name}.")
+        row_index = int(result["index"])
+        open_selected_result_script = f"""
+() => {{
+  const chatList = document.querySelector('[data-testid=\"chat-list\"]');
+  const rows = Array.from(chatList
+    ? chatList.querySelectorAll('[role=\"row\"]')
+    : document.querySelectorAll('[data-testid=\"cell-frame-container\"], [role=\"row\"], [role=\"listitem\"]')
+  ).filter(row => row.innerText && row.innerText.trim());
+  const firstResult = document.querySelector({json.dumps(FIRST_CONTACT_SELECTOR)});
+  const firstResultRow = firstResult && (
+    firstResult.closest('[role=\"row\"], [data-testid=\"cell-frame-container\"]') || firstResult
+  );
+  if (firstResultRow && !rows.includes(firstResultRow)) rows.unshift(firstResultRow);
+  const row = rows[{row_index}];
+  if (!row) return {{status:'missing-result'}};
+  const heading = row.querySelector('[data-testid=\"cell-frame-title\"]') || row.querySelector('[dir=\"auto\"]');
+  const name = heading ? heading.innerText.trim() : row.innerText.trim().split('\\n')[0];
+  const query = {json.dumps(contact_name.casefold().strip())};
+  const normalized = name.toLocaleLowerCase();
+  if (!(normalized === query || normalized.includes(query) || query.includes(normalized)))
+    return {{status:'result-mismatch', name}};
+  row.click();
+  return {{status:'clicked', name}};
+}}
+"""
+        click_result = _cdp_evaluate(page, f"({open_selected_result_script})()", timeout=5)
+        if not isinstance(click_result, dict) or click_result.get("status") != "clicked":
+            raise WhatsAppError(
+                "Não consegui abrir o primeiro resultado do WhatsApp. "
+                "A conversa continua sem a mensagem preenchida."
+            )
+        contact = str(click_result.get("name", "")).strip()
+
+    _wait_for_conversation_composer(page)
 
     message_json = json.dumps(message, ensure_ascii=False)
     compose_script = f"""
 () => {{
   const field = document.querySelector('[data-testid=\"conversation-compose-box-input\"]') ||
-    document.querySelector('[contenteditable=\"true\"][data-tab=\"10\"]') ||
     document.querySelector('footer [contenteditable=\"true\"]');
-  if (!field) return false;
+  if (!field || !field.isConnected || !field.getClientRects().length) return false;
   field.focus();
   field.textContent = '';
   document.execCommand('insertText', false, {message_json});
   field.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'insertText', data:{message_json}}}));
-  return true;
+  return field.innerText.trim() === {message_json};
 }}
 """
     if not _cdp_evaluate(page, f"({compose_script})()", timeout=5):
         raise WhatsAppError("Não consegui preparar o texto na conversa do WhatsApp.")
     return {
         "status": "prepared",
-        "contact": str(matches[0]["name"]),
+        "contact": contact,
         "message": message,
         "send_mode": "browser_accessibility",
     }
@@ -476,16 +725,32 @@ def prepare_whatsapp_message(contact_name: str, message: str) -> dict:
             "Informe outro nome, apelido ou nome completo."
         )
     if len(matches) > 1:
-        names = []
-        for match in matches:
-            name = str(match.get("name", "")).strip()
-            if name and name not in names:
-                names.append(name)
-        if len(names) > 1:
-            return {"status": "ambiguous", "contacts": names}
-
+        return {
+            "status": "ambiguous",
+            "contacts": [str(match["name"]) for match in matches],
+        }
     contact = str(matches[0]["name"])
-    return _prepare_native_conversation(contact, message)
+    if matches[0].get("source") == "contacts_picker":
+        return _prepare_native_conversation(
+            contact,
+            message,
+            source="contacts_picker",
+            selected_result=matches[0],
+        )
+    return _prepare_native_conversation(
+        contact,
+        message,
+        selected_result=matches[0],
+    )
+
+
+def search_whatsapp_contacts(contact_name: str) -> list[str]:
+    """Search contacts/chats already visible in WhatsApp Web by display name."""
+    return [
+        name
+        for match in _search_native_contacts(contact_name)
+        if (name := str(match.get("name", "")).strip())
+    ]
 
 
 def open_whatsapp_url(prepared: dict) -> dict:
@@ -518,19 +783,11 @@ def send_whatsapp_prepared(prepared: dict) -> dict:
     before = _cdp_evaluate(page, f"({before_script})()", timeout=5)
     before = int(before) if isinstance(before, int) else 0
 
-    send_script = """
-() => {
-  const send = document.querySelector('[data-testid="send"]') ||
-    document.querySelector('button[aria-label*="Enviar"]') ||
-    document.querySelector('[aria-label*="Enviar"]');
-  if (!send) return {status:"missing-send"};
-  send.click();
-  return {status:"clicked"};
-}
-"""
-    send_result = _cdp_evaluate(page, f"({send_script})()", timeout=5)
-    if not isinstance(send_result, dict) or send_result.get("status") != "clicked":
-        raise WhatsAppError("Não encontrei o botão de envio no WhatsApp Web.")
+    if not _press_message_enter(page):
+        raise WhatsAppError(
+            "Não encontrei o botão de envio nem consegui enviar a mensagem "
+            "com Enter no WhatsApp Web."
+        )
 
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -542,8 +799,11 @@ def send_whatsapp_prepared(prepared: dict) -> dict:
             """
 () => {
   const field = document.querySelector('[data-testid="conversation-compose-box-input"]') ||
+    document.querySelector('footer .selectable-text[contenteditable="true"]') ||
+    document.querySelector('.selectable-text[contenteditable="true"]') ||
     document.querySelector('[contenteditable="true"][data-tab="10"]') ||
-    document.querySelector('footer [contenteditable="true"]');
+    document.querySelector('footer [contenteditable="true"]') ||
+    document.querySelector('.selectable-text');
   return !field || !field.innerText.trim();
 }
 """,
@@ -563,7 +823,7 @@ def send_whatsapp_prepared(prepared: dict) -> dict:
 def whatsapp_status() -> dict:
     return {
         "status": "ready",
-        "native_search": "WhatsApp Web via Chrome/Edge",
+        "native_search": "WhatsApp Web via Firefox",
         "optional_contacts": len(_read_contacts()),
         "send_mode": "automação DOM com confirmação explícita",
     }

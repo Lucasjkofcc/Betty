@@ -283,7 +283,15 @@ def shutdown_sync(timeout: float = 8.0, *, full_sync: bool = True) -> bool:
     stop_auto_sync()
     thread = _auto_thread
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        try:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        except KeyboardInterrupt:
+            _last_error = "encerramento interrompido enquanto aguardava sincronização"
+            return False
+        if thread.is_alive():
+            # Keep the database and client open while the worker may still use them.
+            _last_error = "tempo limite aguardando sincronização automática"
+            return False
 
     engine = _engine
     client = _client
@@ -314,11 +322,17 @@ def shutdown_sync(timeout: float = 8.0, *, full_sync: bool = True) -> bool:
                     daemon=True,
                 )
                 worker.start()
-                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+                try:
+                    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+                except KeyboardInterrupt:
+                    sync_succeeded = False
+                    sync_can_close_engine = False
+                    _last_error = "encerramento interrompido durante sincronização final"
                 if not result["done"]:
                     sync_succeeded = False
                     sync_can_close_engine = False
-                    _last_error = "timeout global do encerramento"
+                    if _last_error is None:
+                        _last_error = "timeout global do encerramento"
                 else:
                     sync_succeeded = bool(result["succeeded"])
                     if "error" in result:

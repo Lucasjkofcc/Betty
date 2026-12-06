@@ -223,6 +223,9 @@ Regras:
   "escolha algo aleatório para aprender" significam AUTONOMY_DO_ONE;
   "continue seus estudos" significa AUTONOMY_RESUME; "pare suas atividades"
   significa AUTONOMY_PAUSE, e "desative a autonomia" significa AUTONOMY_STOP.
+- Só use AUTONOMY_* quando o pedido mencionar claramente autonomia, estudos,
+  aprendizado ou atividades autônomas. Desativar outro recurso, como o facial
+  check, ou pedir uma mensagem não é um comando de autonomia.
 - Use AUTONOMY_LUCAS_SEARCH para pesquisar um interesse do Lucas e
   AUTONOMY_LUCAS_HISTORY para consultas sobre pesquisas feitas enquanto ele
 estava ausente. Use AUTONOMY_GITHUB_SEARCH para projetos no GitHub e

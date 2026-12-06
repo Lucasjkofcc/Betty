@@ -555,6 +555,33 @@ class BrowserController:
     def search_results(self, limit=10):
         if not self._session_alive():
             return []
+        current_url = self.current_url()
+        if isinstance(current_url, str) and "duckduckgo.com/html" in current_url:
+            results = []
+            seen = set()
+            for item in self.driver.find_elements(By.CSS_SELECTOR, ".result"):
+                if len(results) >= limit:
+                    break
+                try:
+                    link = item.find_element(By.CSS_SELECTOR, "a.result__a")
+                    href = link.get_attribute("href")
+                    title = (link.text or "").strip()
+                    if not href or not title or href in seen:
+                        continue
+                    snippets = item.find_elements(By.CSS_SELECTOR, ".result__snippet")
+                    description = (snippets[0].text or "").strip() if snippets else ""
+                    seen.add(href)
+                    results.append({
+                        "number": len(results) + 1,
+                        "title": title[:300],
+                        "url": href,
+                        "description": description[:1000],
+                    })
+                except (NoSuchElementException, StaleElementReferenceException, WebDriverException):
+                    continue
+            self._search_results = results
+            return results
+
         mojeek_items = self.driver.find_elements(
             By.XPATH, "//ul[contains(@class,'results-standard')]/li"
         )
@@ -630,9 +657,11 @@ class BrowserController:
 
     def search(self, query, limit=5):
         query = (query or "").strip()
-        if not query or not self.open(
-            "https://www.mojeek.com/search?q=" + quote_plus(query)
-        ):
+        if not query:
+            return []
+        limit = max(1, min(int(limit), 10))
+        mojeek_url = "https://www.mojeek.com/search?q=" + quote_plus(query)
+        if not self.open(mojeek_url):
             return []
         try:
             self._wait().until(
@@ -647,9 +676,23 @@ class BrowserController:
             if detect_captcha(context):
                 self._log("Mojeek apresentou CAPTCHA; não vou tentar contorná-lo.")
             else:
-                self._log("Mojeek não exibiu resultados de pesquisa.")
+                self._log("Mojeek não exibiu resultados; tentando a busca HTML do DuckDuckGo.")
+
+        results = self.search_results(limit=limit)
+        if results:
+            return results
+
+        duckduckgo_url = "https://html.duckduckgo.com/html/?q=" + quote_plus(query)
+        if not self.open(duckduckgo_url):
             return []
-        return self.search_results(limit=max(1, min(int(limit), 10)))
+        try:
+            self._wait().until(
+                lambda driver: driver.find_elements(By.CSS_SELECTOR, ".result a.result__a")
+            )
+        except (TimeoutException, WebDriverException):
+            self._log("A busca HTML do DuckDuckGo não retornou resultados.")
+            return []
+        return self.search_results(limit=limit)
 
     def open_result(self, number):
         try:

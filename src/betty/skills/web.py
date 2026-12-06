@@ -90,7 +90,7 @@ def search_web(query: str, max_results: int = 5):
     )
     if ddgs_error:
         print(
-            "[Betty] DDGS falhou e o Mojeek no Firefox não retornou "
+            "[Betty] DDGS, Mojeek e a busca HTML alternativa não retornaram "
             "resultados."
         )
     return []

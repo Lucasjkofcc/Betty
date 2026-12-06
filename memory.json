@@ -3,16 +3,16 @@
     "nome": "Lucas",
     "personagem_favorita": "Beatrice",
     "autonomy:state": {
-        "enabled": true,
+        "enabled": false,
         "paused": false,
-        "disabled_by_user": false,
+        "disabled_by_user": true,
         "one_shot": false,
         "requested": false,
         "requested_owner": null,
         "requested_topic": null,
         "requested_mode": null,
         "active_activity": null,
-        "updated_at": "2026-12-06T03:32:17-03:00"
+        "updated_at": "2026-12-06T10:55:53-03:00"
     },
     "autonomy:interests:lucas": [
         {
@@ -894,6 +894,49 @@
             "spoiler_sensitive": false,
             "progress": null,
             "updates": []
+        }
+    ],
+    "autonomy:history": [
+        {
+            "id": "da3c36bc-7bbe-4b13-8842-c722578ba44d",
+            "activity": "random_exploration",
+            "category": "random_exploration",
+            "source_bucket": "random",
+            "interest_owner": null,
+            "topic": "conceito de conceitos básicos de teoria da informação",
+            "reason": "exploração aleatória fora da prioridade de um perfil específico",
+            "resources": {
+                "available": true,
+                "enabled": true,
+                "error": null,
+                "interval_seconds": 5.0,
+                "critical_seconds": 30.0,
+                "alert_seconds": 10.0,
+                "recovery_seconds": 60.0,
+                "limits": {
+                    "cpu_global": 95.0,
+                    "ram_global": 90.0,
+                    "ram_betty": 40.0,
+                    "cpu_betty": 85.0
+                },
+                "last": {
+                    "cpu_global": 44.1,
+                    "ram_global": 70.6,
+                    "ram_available_mb": 2835.4375,
+                    "ram_betty_percent": 24.828589001918896,
+                    "ram_betty_mb": 2395.23046875,
+                    "cpu_betty": 29.715045101578024
+                },
+                "active_incidents": {}
+            },
+            "result": "failed",
+            "knowledge_ids": [],
+            "errors": [
+                "Nenhuma fonte utilizável encontrada para: conceito de conceitos básicos de teoria da informação"
+            ],
+            "state": "failed",
+            "started_at": "2026-12-06T09:42:20-03:00",
+            "completed_at": "2026-12-06T09:42:58-03:00"
         }
     ]
 }
