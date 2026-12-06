@@ -76,7 +76,10 @@ def parse_simple_reminder(
             hour, minute = 9, 0
             clock_end = date_match.end()
         local_naive = datetime.combine(target_date, time(hour, minute))
-        due = local_naive.astimezone()
+        # Interpret calendar times in the timezone supplied by the caller.
+        # astimezone() without an argument would use the machine's timezone,
+        # which can differ from the user's local timezone in CI or services.
+        due = local_naive.replace(tzinfo=current.tzinfo)
         description = _description(cleaned[clock_end:])
 
     if not description:
