@@ -23,7 +23,7 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Instalar dependências do projeto
-        run: uv sync --locked
+        run: uv sync
 
       - name: Executar testes
         run: uv run --locked --with numpy --with ollama python -m unittest discover -s tests -v
