@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -86,6 +88,60 @@ class QwenTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "não está instalado"):
                 qwen._call_qwen("system", "mensagem")
 
+    def test_cancellable_qwen_call_closes_its_stream(self):
+        cancelled = threading.Event()
+        closed = threading.Event()
+
+        def response_stream():
+            try:
+                yield SimpleNamespace(message=SimpleNamespace(content="parcial"))
+                cancelled.set()
+                yield SimpleNamespace(message=SimpleNamespace(content="ignorado"))
+            finally:
+                closed.set()
+
+        client = SimpleNamespace(
+            chat=unittest.mock.Mock(return_value=response_stream())
+        )
+        with patch.object(qwen, "_ollama_client", client):
+            result = qwen._call_qwen(
+                "system",
+                "mensagem",
+                cancelled=cancelled,
+            )
+
+        self.assertEqual("", result)
+        self.assertTrue(closed.is_set())
+        self.assertTrue(client.chat.call_args.kwargs["stream"])
+
+    def test_http_fallback_streams_incremental_ollama_responses(self):
+        response = SimpleNamespace(
+            status_code=200,
+            iter_lines=lambda: iter([
+                '{"message":{"content":"tema "}}',
+                '{"message":{"content":"escolhido"}}',
+            ]),
+        )
+        client = SimpleNamespace(
+            stream=unittest.mock.Mock(return_value=nullcontext(response))
+        )
+        with patch("betty.qwen.httpx.Client", return_value=client):
+            fallback = qwen._HttpOllamaClient("http://ollama.test", timeout=1)
+            chunks = list(fallback.chat(
+                model=qwen.MODEL,
+                messages=[],
+                options={},
+                keep_alive="5m",
+                stream=True,
+            ))
+
+        self.assertEqual(
+            ["tema ", "escolhido"],
+            [chunk.message.content for chunk in chunks],
+        )
+        self.assertEqual("POST", client.stream.call_args.args[0])
+        self.assertTrue(client.stream.call_args.kwargs["json"]["stream"])
+
     def test_invalid_or_explanatory_router_output_is_never_executable(self):
         for output in (
             "POWEROFF\nVou desligar o computador.",
@@ -104,6 +160,41 @@ class QwenTests(unittest.TestCase):
             qwen.validate_command("SEARCH_WEB", "pesquise sobre OCR"),
         )
         self.assertEqual("UNKNOWN", qwen.validate_command("SEARCH_WEB"))
+
+    def test_autonomy_intents_are_validated_for_router(self):
+        for command in (
+            "AUTONOMY_STATUS",
+            "AUTONOMY_LEARNED_TODAY",
+            "AUTONOMY_STUDYING",
+            "AUTONOMY_DISCOVERIES",
+            "AUTONOMY_PROJECTS",
+            "AUTONOMY_DO_ONE",
+            "AUTONOMY_PAUSE",
+            "AUTONOMY_RESUME",
+            "AUTONOMY_STOP",
+            "AUTONOMY_LUCAS_SEARCH",
+            "AUTONOMY_GITHUB_SEARCH",
+            "AUTONOMY_LUCAS_HISTORY",
+            "INTEREST_LIST",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(command, qwen.validate_command(command))
+        self.assertEqual(
+            "AUTONOMY_LEARN|Rust",
+            qwen.validate_command("AUTONOMY_LEARN|Rust"),
+        )
+        self.assertEqual(
+            "INTEREST_ADD|Lua",
+            qwen.validate_command("INTEREST_ADD|Lua"),
+        )
+        self.assertEqual(
+            "INTEREST_CORRECT|Lua|Lua language",
+            qwen.validate_command("INTEREST_CORRECT|Lua|Lua language"),
+        )
+        self.assertEqual(
+            "INTEREST_PROGRESS|Re:Zero|episódio 7",
+            qwen.validate_command("INTEREST_PROGRESS|Re:Zero|episódio 7"),
+        )
 
     def test_valid_reminder_and_memory_commands_keep_their_formats(self):
         self.assertEqual(

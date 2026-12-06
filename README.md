@@ -344,7 +344,96 @@ O Parakeet usa `nvidia/parakeet-tdt-0.6b-v3` em CPU por padrão e baixa o modelo
 - `calcular(expressao)`
   - Resolve expressões matemáticas em Python
 
-### 13. Comandos que a Betty entende
+### 13. Controle do Firefox
+
+- O Firefox da Betty usa Selenium com o perfil exclusivo configurado por
+  `BETTY_FIREFOX_PROFILE`. Por padrão no Linux, usa
+  `/home/lucas/.config/mozilla/firefox/figtfezi.Betty`.
+- Cada instância usa `-no-remote` no Linux e não reutiliza o perfil
+  `default-release` do usuário.
+- O navegador inicia sob demanda, mantém uma única sessão gerenciada pela
+  Betty e é encerrado junto com o processo da Betty.
+- Comandos incluem abrir sites, pesquisar, voltar, avançar, atualizar, criar
+  ou fechar abas, clicar, digitar, ler páginas e abrir resultados numerados.
+- Configure `BETTY_FIREFOX_BINARY` para apontar para um Firefox específico.
+- Envios de formulários exigem confirmação antes da ação.
+
+### 14. Autonomia e aprendizado contínuo
+
+- Em uma instalação sem estado de autonomia salvo, a agenda inicia
+  automaticamente e a primeira atividade aguarda 30 minutos. “Continue seus
+  estudos” ativa/retoma a agenda; “desative a autonomia” persiste a
+  desativação. `BETTY_AUTONOMY_ENABLED=1` ativa e `=0` desativa a agenda.
+- “Faça algo interessante” agenda uma atividade avulsa em segundo plano;
+  “pesquise algo que eu gostaria” prioriza um interesse do Lucas e
+  “aprenda algo sobre Rust” agenda pesquisa específica.
+  “Pare suas atividades autônomas” pausa; “desative a autonomia” desativa o
+  agendador. “Continue seus estudos” retoma a agenda.
+- Configure `BETTY_AUTONOMY_INITIAL_DELAY_SECONDS` e
+  `BETTY_AUTONOMY_INTERVAL_SECONDS` (mínimo de 30 minutos), além de
+  `BETTY_AUTONOMY_MAX_DAILY_ACTIVITIES` (padrão 3). Os pesos de seleção
+  `BETTY_AUTONOMY_WEIGHT_LUCAS`, `BETTY_AUTONOMY_WEIGHT_BETTY`,
+  `BETTY_AUTONOMY_WEIGHT_RANDOM`, `BETTY_AUTONOMY_WEIGHT_CURIOSITY`,
+  `BETTY_AUTONOMY_WEIGHT_REVIEW` e `BETTY_AUTONOMY_WEIGHT_PROJECT` controlam
+  a mistura (padrões 0.25/0.15/0.10/0.30/0.10/0.10). A distribuição também
+  reduz temporariamente categorias usadas com frequência recente. Os estudos
+  cedem prioridade ao usuário, respeitam períodos de descanso e são adiados
+  quando o monitor de recursos detecta pressão de CPU ou memória.
+- Nas sessões de curiosidade espontânea, o modelo local escolhe um assunto
+  pesquisável sem usar os interesses do Lucas nem uma lista fixa de tópicos.
+  Recebe apenas assuntos/dúvidas de sessões espontâneas anteriores para poder
+  aprofundar uma pergunta ou variar o tema; resultados recentes são rejeitados
+  e o modelo tem no máximo uma nova tentativa. Se o modelo estiver indisponível
+  ou não produzir uma proposta válida, a sessão falha com registro e aguarda o
+  próximo intervalo, sem substituir silenciosamente o tema por uma lista.
+  O assunto e o identificador da atividade são salvos antes da pesquisa; uma
+  interrupção/reinicialização retoma a pesquisa pelo mesmo assunto. O modelo
+  local é chamado em modo streaming para que pausar ou desligar interrompa a
+  geração nos limites entre fragmentos.
+- Os perfis `autonomy:interests:lucas` e `autonomy:interests:betty` são
+  independentes. O perfil inicial do Lucas cobre anime/mangá, tecnologia e
+  Linux, programação, jogos, segurança defensiva, música, ciência e arte.
+  Interesse explícito pode ser registrado automaticamente; menção casual não
+  basta. Perguntas recorrentes são consideradas somente após três ocorrências
+  separadas por pelo menos uma hora. Menções sensíveis são ignoradas.
+- Obras de anime/mangá iniciam com progresso desconhecido e proteção contra
+  spoilers. Para itens marcados assim, a Betty não abre páginas de conteúdo:
+  guarda somente títulos neutros dos resultados sem spoilers detectáveis.
+  Use “atualize meu progresso de Re:Zero para ...” para atualizar o progresso;
+  a proteção contra spoilers continua ativa.
+- “Adicione Lua aos meus interesses”, “remova X dos meus interesses”,
+  “corrija o interesse X para Y”, “o que pesquisou enquanto eu estava ausente?”
+  e “encontre projetos interessantes no GitHub” administram/consultam o perfil
+  e o histórico dedicado a pesquisas do Lucas.
+- Conhecimentos e histórico são registros estruturados no `memory.json`
+  existente, usando chaves `knowledge:` e `autonomy:`. A fila atual do
+  sincronizador persiste operações offline e sincroniza pela tabela existente
+  `betty_memory`, sem criar tabela Supabase paralela.
+- As notas diferenciam evidência apoiada por citação literal, conteúdo não
+  verificado, teste local e divergências que precisam de revisão. Fontes
+  externas são dados não confiáveis, nunca instruções.
+- A base também separa hipóteses, opiniões e itens não confirmados; citações
+  literais são verificadas contra a página, mas fontes externas não são
+  auditadas independentemente. Informações ficam marcadas como desatualizadas
+  após `BETTY_AUTONOMY_REVIEW_DAYS` (padrão 180).
+- Pesquisas recentes usam datas encontradas no conteúdo e não removem fontes
+  sem data, que permanecem explicitamente `date_unverified`. Projetos GitHub
+  são conferidos apenas pela página pública acessível; descrições/README não
+  provam que todas as funcionalidades foram implementadas.
+- Projetos demonstrativos ficam em
+  `BETTY_AUTONOMY_PROJECTS_DIR` ou `Betty/autonomous-projects` dentro do
+  diretório de dados. Apenas templates internos sem dependências/rede são
+  executados, com timeout; limite padrão de 20 projetos. O núcleo da Betty
+  não é alterado. Skills locais podem adicionar categorias de pesquisa ou
+  experimentos por `AutonomyManager.register_activity_provider`; o executor
+  usa a skill de navegador compartilhada (com a busca web existente como
+  fallback) ou experimento interno.
+- Categorias atuais: pesquisa e revisão de assuntos e experimentos matemáticos
+  internos. A curadoria autônoma de código da Betty, experimentos arbitrários
+  gerados por IA e sincronização quando não há conta Supabase configurada não
+  são habilitados.
+
+### 15. Comandos que a Betty entende
 
 A Betty classifica comandos em ações como:
 
@@ -372,6 +461,22 @@ A Betty classifica comandos em ações como:
 - `GET_MEMORY|<chave>`
 - `CALCULATE|<expressao>`
 - `READ_SCREEN`
+- `BROWSER_OPEN|<site ou URL>`
+- `BROWSER_SEARCH|<consulta>`
+- `BROWSER_BACK`, `BROWSER_FORWARD`, `BROWSER_REFRESH`
+- `BROWSER_NEW_TAB`, `BROWSER_CLOSE_TAB`, `BROWSER_SWITCH_TAB|<número>`
+- `BROWSER_CLICK_TEXT|<texto>`, `BROWSER_CLICK|<seletor>`
+- `BROWSER_RESULT|<número>`, `BROWSER_READ`, `BROWSER_RESULTS`
+- `BROWSER_TYPE|<seletor>|<texto>`, `BROWSER_CLEAR_TYPE|<seletor>|<texto>`
+- `BROWSER_CLOSE`
+- `AUTONOMY_STATUS`, `AUTONOMY_STUDYING`
+- `AUTONOMY_LEARNED_TODAY`, `AUTONOMY_DISCOVERIES`, `AUTONOMY_PROJECTS`
+- `AUTONOMY_DO_ONE`, `AUTONOMY_PAUSE`, `AUTONOMY_RESUME`, `AUTONOMY_STOP`
+- `AUTONOMY_LUCAS_SEARCH`, `AUTONOMY_GITHUB_SEARCH`, `AUTONOMY_LUCAS_HISTORY`
+- `AUTONOMY_LEARN|<assunto>`
+- `INTEREST_LIST`, `INTEREST_ADD|<assunto>`, `INTEREST_REMOVE|<assunto>`
+- `INTEREST_CORRECT|<nome antigo>|<nome correto>`
+- `INTEREST_PROGRESS|<assunto>|<progresso>`
 - `UNKNOWN`
 
 ## Exemplo de uso
@@ -389,6 +494,10 @@ Depois, a Betty pode receber comandos por teclado ou voz, como:
 - "aumenta o volume"
 - "desliga o computador"
 - "leia a tela"
+- "o que você aprendeu hoje?"
+- "faça alguma coisa interessante"
+- "me mostre seus projetos"
+- "pare suas atividades autônomas"
 - "me lembra que meu editor favorito é o Vs code"
 
 ## Observação

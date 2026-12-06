@@ -245,17 +245,44 @@ class SyncEngine:
             remote_updated = str(remote.get("updated_at") or "")
             local = self._local_record(table_name, record_id)
             if remote.get("deleted_at"):
-                apply_remote(remote)
-                with self._lock:
-                    self._connection.execute(
-                        "delete from local_records where table_name=? and record_id=?",
-                        (table_name, record_id),
-                    )
-                    self._connection.commit()
-                applied += 1
+                local = self._local_record(table_name, record_id)
+                apply_tombstone = True
+                if local is not None:
+                    local_payload = json.loads(local["payload"])
+                    local_updated = str(local_payload.get("updated_at") or "")
+                    if local_updated and remote_updated and local_updated > remote_updated:
+                        apply_tombstone = False
+                        self._record_conflict(
+                            table_name,
+                            record_id,
+                            local_payload,
+                            remote,
+                            "Exclusão remota mais antiga que a alteração local.",
+                        )
+                if apply_tombstone:
+                    apply_remote(remote)
+                    with self._lock:
+                        self._connection.execute(
+                            "delete from local_records where table_name=? and record_id=?",
+                            (table_name, record_id),
+                        )
+                        self._connection.commit()
+                    applied += 1
             elif local is not None:
                 local_payload = json.loads(local["payload"])
                 local_updated = str(local_payload.get("updated_at") or "")
+                if (
+                    str(local_payload.get("status") or "").lower() == "done"
+                    and str(remote.get("status") or "").lower() == "pending"
+                ):
+                    self._record_conflict(
+                        table_name,
+                        record_id,
+                        local_payload,
+                        remote,
+                        "Registro local concluído protegido contra retorno para pendente.",
+                    )
+                    continue
                 if remote_updated and local_updated and remote_updated > local_updated:
                     apply_remote(remote)
                     self._save_local_remote(table_name, record_id, remote)

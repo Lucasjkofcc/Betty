@@ -262,18 +262,15 @@ class ResourceMonitor:
 
         for resource, started in self._active_incidents.items():
             duration = now - started
-            if duration >= self.alert_seconds and resource not in self._alerted_incidents:
+            if not self._shutdown_started.is_set():
                 value, limit = self._critical_resources(values)[resource]
                 self._warn(resource, value, limit)
-                self._record("aviso_enviado", resource, values)
-                self._alerted_incidents.add(resource)
-            if duration >= self.warning_seconds and not self._shutdown_started.is_set():
-                self._shutdown_started.set()
                 self._record(
-                    f"encerramento_solicitado_duracao={duration:.1f}s",
+                    f"encerramento_solicitado_imediatamente_duracao={duration:.1f}s",
                     resource,
                     values,
                 )
+                self._shutdown_started.set()
                 if self.shutdown:
                     self.shutdown(f"Consumo crítico contínuo de {resource}")
                 return resource

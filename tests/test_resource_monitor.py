@@ -26,26 +26,22 @@ class ResourceMonitorTests(unittest.TestCase):
         monitor.evaluate(self.normal_values())
         self.assertEqual({}, monitor._active_incidents)
 
-    def test_short_cpu_elevation_does_not_shutdown(self):
+    def test_single_cpu_elevation_shuts_down_immediately(self):
         calls = []
         monitor = ResourceMonitor(shutdown=lambda reason: calls.append(reason))
         monitor.available = True
         monitor.warning_seconds = 30
-        with patch("betty.resource_monitor.time.monotonic", side_effect=[0, 29]):
-            monitor.evaluate(self.elevated_values(cpu_global=95.0))
-            monitor.evaluate(self.elevated_values(cpu_global=95.0))
-        self.assertEqual([], calls)
-        self.assertIn("CPU global", monitor._active_incidents)
+        monitor.evaluate(self.elevated_values(cpu_global=95.0))
+        monitor.evaluate(self.elevated_values(cpu_global=95.0))
+        self.assertEqual(1, len(calls))
 
     def test_continuous_cpu_elevation_shutdowns_once(self):
         calls = []
         monitor = ResourceMonitor(shutdown=lambda reason: calls.append(reason))
         monitor.available = True
         monitor.warning_seconds = 30
-        with patch("betty.resource_monitor.time.monotonic", side_effect=[0, 30, 31]):
-            monitor.evaluate(self.elevated_values(cpu_global=95.0))
-            monitor.evaluate(self.elevated_values(cpu_global=95.0))
-            monitor.evaluate(self.elevated_values(cpu_global=95.0))
+        monitor.evaluate(self.elevated_values(cpu_global=95.0))
+        monitor.evaluate(self.elevated_values(cpu_global=95.0))
         self.assertEqual(1, len(calls))
 
     def test_multiple_critical_resources_only_request_one_shutdown(self):
@@ -87,7 +83,7 @@ class ResourceMonitorTests(unittest.TestCase):
         values = self.elevated_values(cpu_global=95, ram_global=95)
         monitor.evaluate(values)
         monitor.evaluate(values)
-        self.assertEqual(2, announce.call_count)
+        self.assertEqual(1, announce.call_count)
         self.assertEqual(
             {"CPU global", "RAM global"},
             set(monitor._active_incidents),
@@ -110,7 +106,7 @@ class ResourceMonitorTests(unittest.TestCase):
             monitor.evaluate(self.elevated_values(cpu_global=95))
             monitor.evaluate(self.elevated_values(cpu_global=95))
             monitor.evaluate(self.elevated_values(cpu_global=95))
-        self.assertEqual(2, announce.call_count)
+        self.assertEqual(1, announce.call_count)
 
     def test_short_resource_spike_recovers_without_alert(self):
         monitor = ResourceMonitor()
@@ -124,7 +120,7 @@ class ResourceMonitorTests(unittest.TestCase):
             monitor.evaluate(self.elevated_values(cpu_global=95))
             monitor.evaluate(self.elevated_values(cpu_global=95))
             monitor.evaluate(self.normal_values())
-        announce.assert_not_called()
+        announce.assert_called_once()
         self.assertEqual({}, monitor._active_incidents)
 
     def test_process_cpu_is_normalized_and_excludes_monitor_thread(self):

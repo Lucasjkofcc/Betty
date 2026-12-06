@@ -100,6 +100,45 @@ class ReminderParserTests(unittest.TestCase):
         saved = json.loads(agenda.AGENDA_FILE.read_text(encoding="utf-8"))
         self.assertNotIn("+00:00", saved[0]["due_at"])
 
+    def test_due_once_reminder_is_marked_done_and_removed_from_pending(self):
+        reminder = agenda.create_reminder(
+            "2026-12-05T19:00",
+            "once",
+            "tomar agua",
+            now=self.now,
+        )
+        agenda.mark_reminder_notified(
+            reminder["id"],
+            reminder["due_at"],
+            now=datetime(2026, 12, 5, 19, 30),
+        )
+        self.assertEqual([], [
+            item for item in agenda.list_pending_reminders()
+            if item["id"] == reminder["id"]
+        ])
+        saved = json.loads(agenda.AGENDA_FILE.read_text(encoding="utf-8"))
+        saved_reminder = next(item for item in saved if item["id"] == reminder["id"])
+        self.assertEqual("done", saved_reminder["status"])
+        self.assertEqual(reminder["due_at"], saved_reminder["notified_at"])
+
+    def test_due_daily_reminder_advances_without_completion(self):
+        reminder = agenda.create_reminder(
+            "2026-12-05T19:00",
+            "daily",
+            "tomar agua",
+            now=self.now,
+        )
+        agenda.mark_reminder_notified(
+            reminder["id"],
+            reminder["due_at"],
+            now=datetime(2026, 12, 5, 19, 30),
+        )
+        saved = json.loads(agenda.AGENDA_FILE.read_text(encoding="utf-8"))
+        saved_reminder = next(item for item in saved if item["id"] == reminder["id"])
+        self.assertEqual("pending", saved_reminder["status"])
+        self.assertEqual("2026-12-06T19:00", saved_reminder["due_at"])
+        self.assertEqual(reminder["due_at"], saved_reminder["notified_at"])
+
     def test_invalid_or_incomplete_simple_expression_is_not_claimed(self):
         self.assertIsNone(parse_simple_reminder("daqui a 0 minutos"))
         self.assertIsNone(

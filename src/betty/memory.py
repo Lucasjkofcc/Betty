@@ -1,28 +1,31 @@
 import json
 import os
-import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 MEMORY_FILE = Path("memory.json")
+_MEMORY_LOCK = threading.RLock()
 
 
 def load_memory():
-    if not MEMORY_FILE.exists():
-        return {}
+    with _MEMORY_LOCK:
+        if not MEMORY_FILE.exists():
+            return {}
 
-    with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
 
 
 def save_memory(key, value):
-    memory = load_memory()
-    memory[key] = value
-    temporary = MEMORY_FILE.with_suffix(".tmp")
-    with open(temporary, "w", encoding="utf-8") as f:
-        json.dump(memory, f, ensure_ascii=False, indent=4)
-    os.replace(temporary, MEMORY_FILE)
+    with _MEMORY_LOCK:
+        memory = load_memory()
+        memory[key] = value
+        temporary = MEMORY_FILE.with_suffix(".tmp")
+        with open(temporary, "w", encoding="utf-8") as f:
+            json.dump(memory, f, ensure_ascii=False, indent=4)
+        os.replace(temporary, MEMORY_FILE)
     try:
         from .sync_service import enqueue_upsert
         enqueue_upsert(
@@ -43,3 +46,17 @@ def save_memory(key, value):
 def get_memory(key):
     memory = load_memory()
     return memory.get(key)
+
+
+def apply_remote_memory(key, value=None, *, deleted=False):
+    """Apply a synced record locally without enqueueing it again."""
+    with _MEMORY_LOCK:
+        memory = load_memory()
+        if deleted:
+            memory.pop(key, None)
+        else:
+            memory[key] = value
+        temporary = MEMORY_FILE.with_suffix(".tmp")
+        with open(temporary, "w", encoding="utf-8") as f:
+            json.dump(memory, f, ensure_ascii=False, indent=4)
+        os.replace(temporary, MEMORY_FILE)

@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from .supabase import (
     device_id,
 )
 from .sync import SyncEngine
+from . import memory as local_memory
 
 
 _client: SupabaseClient | None = None
@@ -18,6 +20,7 @@ _engine: SyncEngine | None = None
 _auto_thread: threading.Thread | None = None
 _sync_lock = threading.Lock()
 _stop_event = threading.Event()
+_wake_event = threading.Event()
 _internet_state = "desconectado"
 _last_error: str | None = None
 
@@ -139,21 +142,13 @@ def _write_json_atomic(path: Path, data: Any) -> None:
 
 
 def _apply_memory_remote(record: dict[str, Any]) -> None:
-    path = Path("memory.json")
-    try:
-        memory = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        memory = {}
-    if not isinstance(memory, dict):
-        memory = {}
     identifier = str(record.get("id") or "")
     if not identifier:
         return
     if record.get("deleted_at"):
-        memory.pop(identifier, None)
+        local_memory.apply_remote_memory(identifier, deleted=True)
     elif "value" in record:
-        memory[identifier] = record["value"]
-    _write_json_atomic(path, memory)
+        local_memory.apply_remote_memory(identifier, record["value"])
 
 
 def _apply_agenda_remote(record: dict[str, Any]) -> None:
@@ -254,13 +249,15 @@ def start_auto_sync() -> None:
     if _auto_thread is not None and _auto_thread.is_alive():
         return
 
+    _stop_event.clear()
     interval = float(os.environ.get("BETTY_SYNC_INTERVAL_SECONDS", "60"))
     interval = max(5.0, interval)
 
     def loop() -> None:
         while not _stop_event.is_set():
             synchronize_now()
-            _stop_event.wait(interval)
+            _wake_event.clear()
+            _wake_event.wait(interval)
 
     _auto_thread = threading.Thread(
         target=loop,
@@ -272,23 +269,57 @@ def start_auto_sync() -> None:
 
 def stop_auto_sync() -> None:
     _stop_event.set()
+    _wake_event.set()
 
 
-def shutdown_sync(timeout: float = 5.0) -> bool:
+def request_sync() -> None:
+    """Wake the existing synchronization thread without starting a new thread."""
+    _wake_event.set()
+
+
+def shutdown_sync(timeout: float = 8.0, *, full_sync: bool = True) -> bool:
     global _client, _engine
     stop_auto_sync()
     thread = _auto_thread
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=max(0.0, timeout))
-    if thread is not None and thread.is_alive():
-        return False
-    if _engine is not None:
-        _engine.close()
-        _engine = None
-    if _client is not None:
-        _client.close()
-        _client = None
-    return True
+        thread.join(timeout=min(2.0, max(0.0, timeout)))
+
+    engine = _engine
+    client = _client
+    sync_succeeded = True
+    pending_before = engine.pending_count() if engine is not None else 0
+
+    if engine is not None and client is not None and client.is_connected():
+        if client.internet_available():
+            try:
+                if full_sync:
+                    engine.synchronize(synchronization_collections())
+                else:
+                    engine.flush()
+                sync_succeeded = engine.pending_count() == 0
+                if sync_succeeded:
+                    _last_error = None
+            except SupabaseError as error:
+                sync_succeeded = False
+                _last_error = str(error)
+        else:
+            sync_succeeded = pending_before == 0
+            _internet_state = "offline"
+    elif engine is not None and pending_before:
+        sync_succeeded = False
+
+    try:
+        if engine is not None:
+            engine.close()
+            _engine = None
+    except sqlite3.Error as error:
+        sync_succeeded = False
+        _last_error = str(error)
+    finally:
+        if client is not None:
+            client.close()
+            _client = None
+    return sync_succeeded
 
 
 def detailed_status() -> dict[str, Any]:
@@ -328,8 +359,10 @@ def detailed_status() -> dict[str, Any]:
 def enqueue_upsert(table_name: str, record_id: str, record: dict[str, Any]) -> None:
     _, engine = get_sync()
     engine.enqueue_upsert(table_name, record_id, record)
+    request_sync()
 
 
 def enqueue_delete(table_name: str, record_id: str) -> None:
     _, engine = get_sync()
     engine.enqueue_delete(table_name, record_id)
+    request_sync()

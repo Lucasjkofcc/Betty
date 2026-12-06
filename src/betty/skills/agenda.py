@@ -233,6 +233,50 @@ def complete_reminder(reminder_id: int | str) -> bool:
     return False
 
 
+def delete_reminder(reminder_id: int | str) -> bool:
+    with _lock:
+        reminders = _read_reminders()
+        for reminder in reminders:
+            if _matches_reminder_id(reminder, reminder_id):
+                reminder["deleted_at"] = datetime.now().astimezone().isoformat()
+                reminder["status"] = "done"
+                reminder["updated_at"] = datetime.now().astimezone().isoformat()
+                _write_reminders(reminders)
+                _enqueue_reminder(reminder, deleted=True)
+                return True
+    return False
+
+
+def update_reminder(
+    reminder_id: int | str,
+    *,
+    title: str | None = None,
+    due_at: str | None = None,
+    recurrence: str | None = None,
+) -> dict | None:
+    with _lock:
+        reminders = _read_reminders()
+        for reminder in reminders:
+            if not _matches_reminder_id(reminder, reminder_id):
+                continue
+            if title is not None:
+                if not title.strip():
+                    raise ValueError("A descrição do lembrete não pode ficar vazia.")
+                reminder["title"] = title.strip()
+            if due_at is not None:
+                due = datetime.fromisoformat(due_at)
+                reminder["due_at"] = _local_time(due).isoformat(timespec="minutes")
+            if recurrence is not None:
+                if recurrence not in RECURRENCES:
+                    raise ValueError("A recorrência deve ser única, diária ou semanal.")
+                reminder["recurrence"] = recurrence
+            reminder["updated_at"] = datetime.now().astimezone().isoformat()
+            _write_reminders(reminders)
+            _enqueue_reminder(reminder)
+            return reminder.copy()
+    return None
+
+
 def due_reminders(*, now: datetime | None = None) -> list[dict]:
     current_time = datetime.now() if now is None else _local_time(now)
     with _lock:
@@ -262,7 +306,9 @@ def mark_reminder_notified(
                 continue
 
             reminder["notified_at"] = due_at
-            if reminder["recurrence"] != "once":
+            if reminder["recurrence"] == "once":
+                reminder["status"] = "done"
+            else:
                 interval = (
                     timedelta(days=1)
                     if reminder["recurrence"] == "daily"
@@ -292,12 +338,12 @@ def monitor_reminders(
             try:
                 reminders = due_reminders()
                 if reminders:
-                    notify(reminders)
                     for reminder in reminders:
                         mark_reminder_notified(
                             reminder["id"],
                             reminder["due_at"],
                         )
+                    notify(reminders)
             except (OSError, RuntimeError, ValueError) as error:
                 print(f"[Betty] Não foi possível processar a agenda: {error}")
         time.sleep(interval)

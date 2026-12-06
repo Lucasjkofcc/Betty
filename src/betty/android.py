@@ -32,6 +32,27 @@ def _apply_memory_remote(record: dict) -> None:
         save_memory(record["id"], value)
 
 
+def _sync_before_shutdown(supabase, sync) -> None:
+    if supabase is None or sync is None:
+        return
+    if not supabase.is_connected():
+        return
+    try:
+        if supabase.internet_available():
+            sync.synchronize({"betty_memory": _apply_memory_remote})
+    except (SupabaseError, SupabaseUnavailable):
+        pass
+    finally:
+        try:
+            sync.close()
+        except Exception:
+            pass
+        try:
+            supabase.close()
+        except Exception:
+            pass
+
+
 def run_android() -> None:
     if not is_android():
         print("[Betty] Esta interface foi criada para Termux/Android.")
@@ -57,6 +78,7 @@ def run_android() -> None:
             command = input(">>> ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n[Betty] Encerrada.")
+            _sync_before_shutdown(supabase, sync)
             return
         if not command:
             continue
@@ -64,6 +86,7 @@ def run_android() -> None:
         lower = command.casefold()
         if lower in {"sair", "exit", "quit"}:
             print("[Betty] Encerrada.")
+            _sync_before_shutdown(supabase, sync)
             return
         if lower in {"ajuda", "help"}:
             _print_help()

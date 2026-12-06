@@ -75,6 +75,32 @@ else:
         media_resume,
         media_next,
         media_previous,
+        open_browser,
+        close_browser,
+        go_back,
+        go_forward,
+        refresh_page,
+        get_current_url,
+        get_page_title,
+        new_tab,
+        switch_tab,
+        close_tab,
+        click_element,
+        click_text,
+        click_result,
+        double_click_element,
+        hover_element,
+        scroll_page,
+        type_text,
+        clear_and_type,
+        press_key,
+        submit_form,
+        select_option,
+        read_page,
+        read_element,
+        get_links,
+        get_search_results,
+        get_page_structure,
     )
 
 # Importamos o is_speaking para sincronização apenas no desktop.
@@ -94,6 +120,20 @@ from .qwen import (
 
 from .memory import save_memory, get_memory
 from .reminder_parser import parse_simple_reminder
+from .skills.autonomy import (
+    AutonomyManager,
+    add_interest,
+    activity_history,
+    describe_projects,
+    get_interests,
+    lucas_research_history,
+    knowledge_learned_today,
+    recent_discoveries,
+    remove_interest,
+    rename_interest,
+    update_interest_progress,
+    observe_interest_message,
+)
 
 history = []
 _active_user_thread_id = None
@@ -113,9 +153,69 @@ pending_critical_action = None
 CRITICAL_CONFIRMATION_SECONDS = 60
 pending_whatsapp_action = None
 WHATSAPP_CONFIRMATION_SECONDS = 60
+pending_browser_action = None
+BROWSER_CONFIRMATION_SECONDS = 60
 session_attention_enabled = True
 session_screen_complaints_enabled = True
 _resource_monitor = None
+_autonomy_manager = None
+_autonomy_announcement_lock = threading.Lock()
+_shutdown_full_sync = True
+_shutdown_in_progress = threading.Event()
+
+
+def _autonomy_busy():
+    return bool(
+        task_in_progress.is_set()
+        or screen_task_in_progress.is_set()
+        or is_speaking.is_set()
+        or audio_queue.unfinished_tasks > 0
+    ) if not is_android() else task_in_progress.is_set()
+
+
+def _autonomy_announce(record):
+    sources = record.get("sources", [])
+    if (
+        _autonomy_busy()
+        or record.get("interest_owner") != "lucas"
+        or record.get("evidence_status") != "source_supported"
+        or record.get("confidence", 0) < 0.75
+        or len({item.get("url") for item in sources if isinstance(item, dict)}) < 2
+    ):
+        return
+    explanation = str(record.get("explanation", "")).strip()
+    if not explanation:
+        return
+    with _autonomy_announcement_lock:
+        previous = get_memory("autonomy:last_discovery_announcement")
+        try:
+            if time.time() - float(previous) < 6 * 60 * 60:
+                return
+        except (TypeError, ValueError):
+            pass
+        save_memory("autonomy:last_discovery_announcement", time.time())
+    message = (
+        f"Lucas, encontrei algo interessante sobre {record.get('subject', 'um assunto')}: "
+        f"{explanation[:320]}"
+    )
+    print(f"[Betty] {message}")
+    if not is_android():
+        speak(message)
+
+
+def _get_autonomy_manager():
+    global _autonomy_manager
+    if _autonomy_manager is None:
+        _autonomy_manager = AutonomyManager(
+            resource_status=(
+                lambda: _resource_monitor.status()
+                if _resource_monitor is not None
+                else None
+            ),
+            is_busy=_autonomy_busy,
+            announce=_autonomy_announce,
+        )
+    return _autonomy_manager
 
 
 def _append_history(role, texto):
@@ -296,6 +396,42 @@ def _handle_pending_whatsapp_action(comando):
     return False
 
 
+def _handle_pending_browser_action(comando):
+    global pending_browser_action
+    if pending_browser_action is None:
+        return False
+
+    selector, expires_at = pending_browser_action
+    normalized = unicodedata.normalize("NFD", comando.casefold().strip())
+    normalized = unicodedata.normalize("NFD", normalized).encode("ascii", "ignore").decode("ascii")
+    normalized = normalized.strip(" \t.,!?;:")
+
+    if time.monotonic() > expires_at:
+        pending_browser_action = None
+        responder(
+            finalizar_resposta("A confirmação expirou; o formulário não foi enviado."),
+            personalizar=False,
+        )
+        return True
+
+    if normalized in {"sim", "confirmar", "confirmar envio", "prosseguir", "enviar"}:
+        pending_browser_action = None
+        responder(
+            "Formulário enviado."
+            if submit_form(selector)
+            else "Não encontrei o formulário."
+        )
+        return True
+
+    if normalized in {"nao", "cancelar", "cancela", "nunca", "deixa"}:
+        pending_browser_action = None
+        responder(finalizar_resposta("Envio cancelado."), personalizar=False)
+        return True
+
+    pending_browser_action = None
+    return False
+
+
 def _normalize_feature_command(comando):
     normalized = unicodedata.normalize("NFD", comando.casefold().strip())
     normalized = normalized.encode("ascii", "ignore").decode("ascii")
@@ -388,7 +524,9 @@ def _handle_session_feature_command(comando):
 
 
 def _processar_comando(comando):
-    global modo_voz, pending_critical_action, pending_whatsapp_action
+    global modo_voz, pending_critical_action, pending_whatsapp_action, pending_browser_action
+    if _shutdown_in_progress.is_set():
+        return
 
     contexto = _history_context()
     normalized_input = _normalize_feature_command(comando)
@@ -400,6 +538,8 @@ def _processar_comando(comando):
     if _handle_pending_critical_action(comando):
         return
     if _handle_pending_whatsapp_action(comando):
+        return
+    if _handle_pending_browser_action(comando):
         return
     if _handle_session_feature_command(comando):
         return
@@ -714,8 +854,7 @@ def _processar_comando(comando):
         )
         horario = lembrete["due_at"][11:16]
         responder(
-            f"Lembrete {lembrete['id']} anotado: {lembrete['title']}, "
-            f"em {data} às {horario}."
+            f"Lembrete anotado: {lembrete['title']}, em {data} às {horario}."
         )
 
     elif acao == "REMINDER_DETAILS":
@@ -1036,6 +1175,331 @@ def _processar_comando(comando):
             return
         responder(comentario, personalizar=False)
 
+    elif acao == "AUTONOMY_STATUS":
+        status = _get_autonomy_manager().status()
+        if status["active"]:
+            active = status["active"]
+            responder(
+                f"Estou estudando {active['topic']} ({active['category']}). "
+                f"Autonomia {'ativada' if status['enabled'] else 'desativada'}.",
+                personalizar=False,
+            )
+        elif status["enabled"] and status["paused"]:
+            responder("Meus estudos estão pausados.", personalizar=False)
+        elif status["enabled"]:
+            responder(
+                "A autonomia está ativada; aguardarei o próximo intervalo configurado.",
+                personalizar=False,
+            )
+        else:
+            responder("Não há atividade autônoma em andamento.", personalizar=False)
+
+    elif acao == "AUTONOMY_STUDYING":
+        status = _get_autonomy_manager().status()
+        active = status["active"]
+        if active:
+            responder(
+                f"Estou estudando {active['topic']}, por {active['category']}.",
+                personalizar=False,
+            )
+        else:
+            latest = activity_history(1)
+            responder(
+                f"No momento estou sem uma atividade ativa. "
+                f"Autonomia {'ativada' if status['enabled'] and not status['paused'] else 'pausada ou desativada'}."
+                + (f" Minha última atividade foi {latest[-1]['topic']}." if latest else ""),
+                personalizar=False,
+            )
+
+    elif acao == "AUTONOMY_LEARNED_TODAY":
+        records = knowledge_learned_today()
+        if not records:
+            responder("Ainda não registrei aprendizados hoje.", personalizar=False)
+        else:
+            responder(
+                "Hoje registrei: "
+                + "; ".join(
+                    f"{item['subject']} ({item.get('evidence_status', 'unverified')})"
+                    for item in records[:8]
+                ),
+                personalizar=False,
+            )
+
+    elif acao == "AUTONOMY_DISCOVERIES":
+        records = recent_discoveries(5)
+        if not records:
+            responder("Ainda não registrei descobertas.", personalizar=False)
+        else:
+            responder(
+                "Descobertas recentes: "
+                + "; ".join(
+                    f"{item['subject']}: "
+                    f"{item.get('explanation') or 'fontes reunidas; revisão pendente'}"
+                    for item in records
+                ),
+                personalizar=False,
+            )
+
+    elif acao == "AUTONOMY_PROJECTS":
+        responder(describe_projects(), personalizar=False)
+
+    elif acao == "AUTONOMY_LUCAS_SEARCH":
+        _get_autonomy_manager().request_activity(owner="lucas")
+        responder("Vou pesquisar um assunto do seu perfil em segundo plano.", personalizar=False)
+
+    elif acao == "AUTONOMY_GITHUB_SEARCH":
+        _get_autonomy_manager().request_activity(owner="lucas", mode="projects")
+        responder(
+            "Vou procurar projetos relacionados aos seus interesses. "
+            "A atividade verificará páginas acessíveis, sem executar código externo.",
+            personalizar=False,
+        )
+
+    elif acao == "AUTONOMY_LUCAS_HISTORY":
+        records = lucas_research_history(8)
+        if not records:
+            responder("Ainda não há pesquisas autônomas registradas sobre seus interesses.", personalizar=False)
+        else:
+            responder(
+                "Pesquisas sobre seus interesses: "
+                + "; ".join(
+                    f"{item['topic']} ({item.get('state', 'sem estado')})"
+                    for item in records
+                ),
+                personalizar=False,
+            )
+
+    elif acao.startswith("AUTONOMY_LEARN|"):
+        topic = acao.partition("|")[2].strip()
+        owner = "lucas"
+        try:
+            add_interest(
+                topic,
+                owner="lucas",
+                state="learning",
+                source="explicit_learning_request",
+            )
+        except ValueError:
+            owner = None
+        _get_autonomy_manager().request_activity(
+            owner=owner, topic=topic, mode="concept"
+        )
+        responder(f"Vou estudar {topic} em segundo plano e guardar as fontes.", personalizar=False)
+
+    elif acao == "INTEREST_LIST":
+        interests = get_interests("lucas")
+        responder(
+            "Seus interesses ativos: "
+            + (", ".join(item["name"] for item in interests[:30]) if interests else "nenhum cadastrado"),
+            personalizar=False,
+        )
+
+    elif acao.startswith("INTEREST_ADD|"):
+        topic = acao.partition("|")[2].strip()
+        try:
+            interest = add_interest(topic, source="user_explicit")
+        except ValueError as error:
+            responder(f"Não cadastrei esse interesse: {error}", personalizar=False)
+        else:
+            responder(f"Adicionei {interest['name']} aos seus interesses.", personalizar=False)
+
+    elif acao.startswith("INTEREST_REMOVE|"):
+        topic = acao.partition("|")[2].strip()
+        responder(
+            "Removi o assunto das novidades; o histórico foi preservado."
+            if remove_interest(topic)
+            else "Não encontrei esse interesse.",
+            personalizar=False,
+        )
+
+    elif acao.startswith("INTEREST_CORRECT|"):
+        _, old_name, new_name = acao.split("|", 2)
+        try:
+            changed = rename_interest(old_name, new_name)
+        except ValueError as error:
+            responder(f"Não corrigi o interesse: {error}", personalizar=False)
+        else:
+            responder("Interesse corrigido." if changed else "Não encontrei esse interesse.", personalizar=False)
+
+    elif acao.startswith("INTEREST_PROGRESS|"):
+        _, topic, progress = acao.split("|", 2)
+        responder(
+            "Atualizei o progresso do assunto."
+            if update_interest_progress(topic, progress)
+            else "Não encontrei esse interesse para atualizar.",
+            personalizar=False,
+        )
+
+    elif acao == "AUTONOMY_DO_ONE":
+        _get_autonomy_manager().request_activity()
+        responder(
+            "Escolhi uma atividade para fazer em segundo plano. "
+            "Pode perguntar o que estou estudando.",
+            personalizar=False,
+        )
+
+    elif acao == "AUTONOMY_PAUSE":
+        _get_autonomy_manager().pause()
+        responder("Parei as atividades autônomas; posso continuar quando você pedir.", personalizar=False)
+
+    elif acao == "AUTONOMY_RESUME":
+        _get_autonomy_manager().resume()
+        responder(
+            "Retomei os estudos autônomos. A primeira atividade respeitará o intervalo inicial configurado.",
+            personalizar=False,
+        )
+
+    elif acao == "AUTONOMY_STOP":
+        _get_autonomy_manager().stop()
+        responder("Autonomia desativada. Nenhuma nova atividade será iniciada.", personalizar=False)
+
+    elif acao.startswith("BROWSER_OPEN|"):
+        target = acao.partition("|")[2].strip()
+        responder(
+            "Abrindo no Firefox da Betty."
+            if open_browser(target)
+            else "Não consegui abrir o Firefox da Betty."
+        )
+
+    elif acao.startswith("BROWSER_SEARCH|"):
+        query = acao.partition("|")[2].strip()
+        if open_browser(query):
+            import time as _time
+            _time.sleep(0.5)
+            results = get_search_results()
+            if results:
+                lines = [
+                    f"{item['number']}. {item['title']} — {item['url']}"
+                    for item in results[:5]
+                ]
+                responder("Resultados: " + " ".join(lines))
+            else:
+                responder(f"Pesquisei {query} no Firefox da Betty.")
+        else:
+            responder("Não consegui iniciar ou pesquisar no Firefox da Betty.")
+
+    elif acao.startswith("BROWSER_CLICK_TEXT|"):
+        text = acao.partition("|")[2].strip()
+        responder("Clique realizado." if click_text(text) else f"Não encontrei '{text}'.")
+
+    elif acao.startswith("BROWSER_CLICK|"):
+        selector = acao.partition("|")[2].strip()
+        responder("Clique realizado." if click_element(selector) else "Não encontrei esse elemento.")
+
+    elif acao.startswith("BROWSER_RESULT|"):
+        number = acao.partition("|")[2].strip()
+        responder(
+            f"Resultado {number} aberto."
+            if click_result(number)
+            else "Esse resultado não está disponível. Faça uma pesquisa novamente."
+        )
+
+    elif acao.startswith("BROWSER_TYPE|"):
+        _, selector, text = acao.split("|", 2)
+        responder("Texto digitado." if type_text(selector, text) else "Não encontrei o campo.")
+
+    elif acao.startswith("BROWSER_CLEAR_TYPE|"):
+        _, selector, text = acao.split("|", 2)
+        responder("Campo preenchido." if clear_and_type(selector, text) else "Não encontrei o campo.")
+
+    elif acao == "BROWSER_READ":
+        page = read_page()
+        if page.get("error"):
+            responder("Não consegui ler a página atual.")
+        elif page.get("text"):
+            responder(page["text"][:3000])
+        else:
+            responder("A página não possui texto visível útil.")
+
+    elif acao == "BROWSER_RESULTS":
+        results = get_search_results()
+        if not results:
+            responder("Não há resultados numerados disponíveis.")
+        else:
+            responder("Resultados: " + " ".join(
+                f"{item['number']}. {item['title']} — {item['url']}"
+                for item in results[:10]
+            ))
+
+    elif acao == "BROWSER_LINKS":
+        links = get_links()
+        responder("Links: " + " ".join(f"{item['title']} — {item['url']}" for item in links[:10]) if links else "Não encontrei links relevantes.")
+
+    elif acao == "BROWSER_STRUCTURE":
+        structure = get_page_structure()
+        responder(
+            f"Estrutura: título {structure.get('title') or 'indisponível'}; "
+            f"{structure.get('links', 0)} links; "
+            f"{structure.get('forms', 0)} formulários."
+        )
+
+    elif acao.startswith("BROWSER_READ_ELEMENT|"):
+        selector = acao.partition("|")[2].strip()
+        text = read_element(selector)
+        responder(text if text else "Não encontrei o elemento ou ele está vazio.")
+
+    elif acao == "BROWSER_BACK":
+        responder("Voltei para a página anterior." if go_back() else "Não consegui voltar.")
+
+    elif acao == "BROWSER_FORWARD":
+        responder("Avancei." if go_forward() else "Não consegui avançar.")
+
+    elif acao == "BROWSER_REFRESH":
+        responder("Página atualizada." if refresh_page() else "Não consegui atualizar.")
+
+    elif acao == "BROWSER_NEW_TAB":
+        responder("Nova aba aberta." if new_tab() else "Não consegui abrir uma nova aba.")
+
+    elif acao == "BROWSER_CLOSE_TAB":
+        responder("Aba atual fechada." if close_tab() else "Não consegui fechar a aba.")
+
+    elif acao.startswith("BROWSER_SWITCH_TAB|"):
+        number = acao.partition("|")[2].strip()
+        responder(f"Aba {number} ativada." if switch_tab(number) else "Essa aba não existe.")
+
+    elif acao == "BROWSER_CLOSE":
+        responder("Fechei o Firefox da Betty." if close_browser() else "Não consegui fechar o Firefox da Betty.")
+
+    elif acao.startswith("BROWSER_SCROLL|"):
+        parts = acao.split("|", 2)
+        responder("Página rolada." if scroll_page(parts[1], int(parts[2])) else "Não consegui rolar a página.")
+
+    elif acao.startswith("BROWSER_PRESS|"):
+        key = acao.partition("|")[2].strip()
+        responder("Tecla pressionada." if press_key(key) else "Não consegui pressionar a tecla.")
+
+    elif acao.startswith("BROWSER_SUBMIT|"):
+        selector = acao.partition("|")[2].strip()
+        pending_browser_action = (
+            selector,
+            time.monotonic() + BROWSER_CONFIRMATION_SECONDS,
+        )
+        responder(
+            "Confirmar o envio pode publicar ou transmitir dados. "
+            "Responda confirmar envio ou cancelar.",
+            personalizar=False,
+        )
+
+    elif acao.startswith("BROWSER_SELECT|"):
+        _, selector, value = acao.split("|", 2)
+        responder("Opção selecionada." if select_option(selector, value) else "Não consegui selecionar a opção.")
+
+    elif acao.startswith("BROWSER_DOUBLE_CLICK|"):
+        selector = acao.partition("|")[2].strip()
+        responder("Duplo clique realizado." if double_click_element(selector) else "Não encontrei o elemento.")
+
+    elif acao.startswith("BROWSER_HOVER|"):
+        selector = acao.partition("|")[2].strip()
+        responder("Cursor posicionado." if hover_element(selector) else "Não encontrei o elemento.")
+
+    elif acao == "BROWSER_URL":
+        url = get_current_url()
+        responder(url if url else "Nenhuma página está aberta no Firefox da Betty.")
+
+    elif acao == "BROWSER_TITLE":
+        title = get_page_title()
+        responder(title if title else "Nenhuma página está aberta no Firefox da Betty.")
+
     elif acao == "UNKNOWN":
         try:
             resposta = conversar(comando, contexto)
@@ -1056,6 +1520,8 @@ def _processar_comando(comando):
 
 def processar_comando(comando):
     global _active_user_thread_id
+    if _autonomy_manager is not None:
+        _autonomy_manager.interrupt()
     task_in_progress.set()
     previous_user_thread_id = _active_user_thread_id
     _active_user_thread_id = threading.get_ident()
@@ -1066,6 +1532,10 @@ def processar_comando(comando):
             print(f"[Betty] {mensagem_retorno}")
             speak(mensagem_retorno)
 
+        try:
+            observe_interest_message(comando)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"[Betty Autonomy] Não consegui atualizar o perfil de interesses: {error}")
         _processar_comando(comando)
     finally:
         _active_user_thread_id = previous_user_thread_id
@@ -1158,7 +1628,9 @@ def _announce_reminders(lembretes):
 
 
 def run():
-    global battery_available, _resource_monitor
+    global battery_available, _resource_monitor, _shutdown_full_sync, _autonomy_manager
+    _shutdown_full_sync = True
+    _shutdown_in_progress.clear()
 
     if is_android():
         from .android import run_android
@@ -1181,11 +1653,16 @@ def run():
         print(f"[Betty] Supabase indisponível em modo local: {error}")
 
     def resource_shutdown(reason: str) -> None:
+        global _shutdown_full_sync
+        _shutdown_full_sync = True
+        _shutdown_in_progress.set()
         print(f"[Betty] Encerramento seguro solicitado: {reason}")
         shutdown_requested.set()
         stop_voice_listener.set()
         if _resource_monitor:
             _resource_monitor.stop()
+        if _autonomy_manager:
+            _autonomy_manager.shutdown()
         try:
             from .sync_service import stop_auto_sync
             stop_auto_sync()
@@ -1203,6 +1680,12 @@ def run():
             print(f"[Betty] {_resource_monitor.error}")
     except Exception as error:
         print(f"[Betty] Não foi possível iniciar a proteção de recursos: {error}")
+
+    _autonomy_manager = _get_autonomy_manager()
+    autonomy_status = _autonomy_manager.status()
+    if autonomy_status["enabled"] and not autonomy_status["paused"]:
+        _autonomy_manager.resume()
+        print("[Betty Autonomy] Atividades autônomas retomadas após inicialização.")
 
     if battery_available:
         print("[Betty] Bateria detectada; monitoramento ativado.")
@@ -1283,6 +1766,15 @@ def run():
     finally:
         shutdown_requested.set()
         stop_voice_listener.set()
+        if _autonomy_manager is not None:
+            autonomy_status = _autonomy_manager.status()
+            if autonomy_status["enabled"] or autonomy_status["active"]:
+                _autonomy_manager.shutdown()
+        if not is_android():
+            try:
+                close_browser()
+            except Exception as error:
+                print(f"[Betty Browser] Falha ao encerrar durante shutdown: {error}")
         if voice_listener_thread is not None:
             voice_listener_thread.join(timeout=1)
         text_input_thread.join(timeout=0.2)
@@ -1293,10 +1785,29 @@ def run():
         stop_application_index()
         try:
             from .sync_service import shutdown_sync
-            sync_closed = shutdown_sync()
+            sync_timeout = max(
+                0.0,
+                float(__import__("os").environ.get("BETTY_SYNC_SHUTDOWN_TIMEOUT_SECONDS", "8")),
+            )
+            sync_closed = shutdown_sync(
+                timeout=sync_timeout,
+                full_sync=_shutdown_full_sync,
+            )
         except Exception as error:
             sync_closed = False
             print(f"[Betty] Não foi possível fechar a sincronização: {error}")
+        if not sync_closed:
+            print(
+                "[Betty] Sincronização final não confirmada; "
+                "a fila offline foi preservada para a próxima inicialização."
+            )
+        try:
+            from .ollama_shutdown import shutdown_managed_ollama
+            ollama_closed = shutdown_managed_ollama(timeout=5.0)
+            if not ollama_closed:
+                print("[Betty] Não foi possível confirmar o encerramento do Ollama gerenciado.")
+        except Exception as error:
+            print(f"[Betty] Não foi possível encerrar o Ollama gerenciado: {error}")
         if _resource_monitor:
             _resource_monitor.record_shutdown_result(sync_closed)
         print("\n[Betty] encerrada com segurança. Eu diria")

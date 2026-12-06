@@ -8,6 +8,7 @@ from betty.config import SupabaseConfig, supabase_config
 from betty.skills.agenda import AGENDA_FILE, create_reminder, complete_reminder
 from betty.supabase import SupabaseClient, SupabaseError, SupabaseAuthError
 from betty.sync import SyncEngine
+import betty.sync_service as sync_service
 
 
 class SupabaseConfigurationTests(unittest.TestCase):
@@ -44,6 +45,87 @@ class SupabaseConfigurationTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "publishable"):
                 supabase_config()
+
+
+class ShutdownSyncTests(unittest.TestCase):
+    def test_enqueue_requests_existing_sync_thread_without_new_thread(self):
+        engine = unittest.mock.Mock()
+        with (
+            patch.object(sync_service, "get_sync", return_value=(None, engine)),
+            patch.object(sync_service, "request_sync") as request_sync,
+        ):
+            sync_service.enqueue_upsert(
+                "betty_agenda",
+                "stable-id",
+                {"id": "stable-id", "title": "tomar agua"},
+            )
+        engine.enqueue_upsert.assert_called_once()
+        request_sync.assert_called_once_with()
+
+    def test_shutdown_performs_full_sync_and_closes_resources(self):
+        client = unittest.mock.Mock()
+        client.is_connected.return_value = True
+        client.internet_available.return_value = True
+        client.close = unittest.mock.Mock()
+        engine = unittest.mock.Mock()
+        engine.pending_count.return_value = 0
+        engine.close = unittest.mock.Mock()
+        engine.synchronize.return_value = {"sent": 1, "received": 1}
+
+        with (
+            patch.object(sync_service, "_client", client),
+            patch.object(sync_service, "_engine", engine),
+            patch.object(sync_service, "_auto_thread", None),
+        ):
+            result = sync_service.shutdown_sync(timeout=1)
+
+        self.assertTrue(result)
+        engine.synchronize.assert_called_once()
+        engine.close.assert_called_once()
+        client.close.assert_called_once()
+
+    def test_shutdown_preserves_pending_queue_when_offline(self):
+        client = unittest.mock.Mock()
+        client.is_connected.return_value = True
+        client.internet_available.return_value = False
+        client.close = unittest.mock.Mock()
+        engine = unittest.mock.Mock()
+        engine.pending_count.return_value = 3
+        engine.close = unittest.mock.Mock()
+
+        with (
+            patch.object(sync_service, "_client", client),
+            patch.object(sync_service, "_engine", engine),
+            patch.object(sync_service, "_auto_thread", None),
+        ):
+            result = sync_service.shutdown_sync(timeout=1)
+
+        self.assertFalse(result)
+        engine.synchronize.assert_not_called()
+        engine.flush.assert_not_called()
+        engine.close.assert_called_once()
+        client.close.assert_called_once()
+
+    def test_critical_shutdown_uses_flush_without_full_pull(self):
+        client = unittest.mock.Mock()
+        client.is_connected.return_value = True
+        client.internet_available.return_value = True
+        client.close = unittest.mock.Mock()
+        engine = unittest.mock.Mock()
+        engine.pending_count.side_effect = [2, 0]
+        engine.flush.return_value = 2
+        engine.close = unittest.mock.Mock()
+
+        with (
+            patch.object(sync_service, "_client", client),
+            patch.object(sync_service, "_engine", engine),
+            patch.object(sync_service, "_auto_thread", None),
+        ):
+            result = sync_service.shutdown_sync(timeout=1, full_sync=False)
+
+        self.assertTrue(result)
+        engine.flush.assert_called_once()
+        engine.synchronize.assert_not_called()
 
 
 class SyncEngineTests(unittest.TestCase):

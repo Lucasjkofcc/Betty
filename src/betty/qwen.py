@@ -1,6 +1,7 @@
 import ast
 from datetime import datetime
 import httpx
+import json
 try:
     import ollama
 except ImportError:
@@ -57,16 +58,17 @@ class _HttpOllamaClient:
             timeout=httpx.Timeout(timeout),
         )
 
-    def chat(self, *, model, messages, options, keep_alive):
-        response = self._client.post(
-            "/api/chat",
-            json={
-                "model": model,
-                "messages": messages,
-                "options": options,
-                "keep_alive": keep_alive,
-            },
-        )
+    def chat(self, *, model, messages, options, keep_alive, stream=False):
+        payload = {
+            "model": model,
+            "messages": messages,
+            "options": options,
+            "keep_alive": keep_alive,
+            "stream": stream,
+        }
+        if stream:
+            return self._stream_chat(payload)
+        response = self._client.post("/api/chat", json=payload)
         if response.status_code >= 400:
             try:
                 message = response.json().get("error")
@@ -84,6 +86,29 @@ class _HttpOllamaClient:
         if not isinstance(content, str):
             raise RuntimeError("O Ollama retornou conteúdo inválido.")
         return SimpleNamespace(message=SimpleNamespace(content=content))
+
+    def _stream_chat(self, payload):
+        with self._client.stream("POST", "/api/chat", json=payload) as response:
+            if response.status_code >= 400:
+                try:
+                    message = json.loads(response.read()).get("error")
+                except (ValueError, AttributeError, TypeError):
+                    message = None
+                raise _OllamaAPIError(
+                    message or f"Resposta HTTP {response.status_code} do Ollama.",
+                    response.status_code,
+                )
+            for line in response.iter_lines():
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                    content = data["message"]["content"]
+                except (ValueError, KeyError, TypeError) as error:
+                    raise RuntimeError("O Ollama retornou um fragmento inválido.") from error
+                if not isinstance(content, str):
+                    raise RuntimeError("O Ollama retornou conteúdo inválido.")
+                yield SimpleNamespace(message=SimpleNamespace(content=content))
 
 
 _OLLAMA_RESPONSE_ERROR = getattr(ollama, "ResponseError", _OllamaAPIError)
@@ -120,6 +145,51 @@ COMPLETE_REMINDER|id
 OPEN_PROGRAM nome do aplicativo instalado
 OPEN_GAME nome do jogo
 SEARCH_WEB|consulta
+BROWSER_OPEN|site ou URL
+BROWSER_SEARCH|consulta
+BROWSER_CLICK_TEXT|texto
+BROWSER_CLICK|seletor CSS ou XPath
+BROWSER_RESULT|número
+BROWSER_TYPE|seletor|texto
+BROWSER_CLEAR_TYPE|seletor|texto
+BROWSER_READ
+BROWSER_RESULTS
+BROWSER_LINKS
+BROWSER_STRUCTURE
+BROWSER_READ_ELEMENT|seletor
+BROWSER_BACK
+BROWSER_FORWARD
+BROWSER_REFRESH
+BROWSER_NEW_TAB
+BROWSER_CLOSE_TAB
+BROWSER_SWITCH_TAB|número
+BROWSER_CLOSE
+BROWSER_SCROLL|direção|quantidade
+BROWSER_PRESS|tecla
+BROWSER_SUBMIT|seletor
+BROWSER_SELECT|seletor|valor
+BROWSER_DOUBLE_CLICK|seletor
+BROWSER_HOVER|seletor
+BROWSER_URL
+BROWSER_TITLE
+AUTONOMY_STATUS
+AUTONOMY_LEARNED_TODAY
+AUTONOMY_STUDYING
+AUTONOMY_DISCOVERIES
+AUTONOMY_PROJECTS
+AUTONOMY_LUCAS_SEARCH
+AUTONOMY_GITHUB_SEARCH
+AUTONOMY_LUCAS_HISTORY
+AUTONOMY_LEARN|assunto
+AUTONOMY_DO_ONE
+AUTONOMY_PAUSE
+AUTONOMY_RESUME
+AUTONOMY_STOP
+INTEREST_LIST
+INTEREST_ADD|assunto
+INTEREST_REMOVE|assunto
+INTEREST_CORRECT|nome antigo|nome correto
+INTEREST_PROGRESS|assunto|progresso
 SAVE_MEMORY|chave|valor
 GET_MEMORY|chave
 CALCULATE|expressão matemática
@@ -137,6 +207,21 @@ Regras:
 - Pesquise na web quando o usuário pedir pesquisa ou informação atual/factual.
   Inclua sempre a consulta após SEARCH_WEB|.
 - Use READ_SCREEN somente quando pedirem para ler ou descrever a tela.
+- Use BROWSER_* para comandos que controlam o Firefox da Betty. Use
+  BROWSER_SEARCH para pesquisas que devem abrir resultados no navegador.
+  BROWSER_RESULT abre resultado numerado apresentado anteriormente.
+- Use BROWSER_READ para ler a página aberta no Firefox, não a tela do sistema.
+- Use AUTONOMY_* quando a pessoa perguntar sobre os estudos, aprendizados,
+  projetos ou controle das atividades autônomas. "Faça algo interessante" e
+  "escolha algo aleatório para aprender" significam AUTONOMY_DO_ONE;
+  "continue seus estudos" significa AUTONOMY_RESUME; "pare suas atividades"
+  significa AUTONOMY_PAUSE, e "desative a autonomia" significa AUTONOMY_STOP.
+- Use AUTONOMY_LUCAS_SEARCH para pesquisar um interesse do Lucas e
+  AUTONOMY_LUCAS_HISTORY para consultas sobre pesquisas feitas enquanto ele
+estava ausente. Use AUTONOMY_GITHUB_SEARCH para projetos no GitHub e
+AUTONOMY_LEARN|assunto para aprender sobre um assunto pedido. INTEREST_*
+administra o perfil de interesses, não a memória pessoal geral. Não cadastre
+menções casuais como interesses.
 - Use UNKNOWN para conversa, perguntas que não exigem ferramenta ou pedidos
   ambíguos. Nunca invente que uma ação foi executada.
 - POWEROFF e REBOOT exigem pedido explícito de desligar/reiniciar o computador;
@@ -234,7 +319,16 @@ def analyze_screen():
     return analyze()
 
 
-def _call_qwen(system_prompt, user_prompt, *, temperature=0.2, max_tokens=256):
+def _call_qwen(
+    system_prompt,
+    user_prompt,
+    *,
+    temperature=0.2,
+    max_tokens=256,
+    cancelled=None,
+):
+    if cancelled is not None and cancelled.is_set():
+        return ""
     try:
         client = _get_ollama_client()
         response = client.chat(
@@ -245,7 +339,27 @@ def _call_qwen(system_prompt, user_prompt, *, temperature=0.2, max_tokens=256):
             ],
             options={"temperature": temperature, "num_predict": max_tokens},
             keep_alive="5m",
+            stream=cancelled is not None,
         )
+        if cancelled is None:
+            answer = response.message.content.strip()
+        else:
+            chunks = []
+            try:
+                for chunk in response:
+                    if cancelled.is_set():
+                        return ""
+                    content = chunk.message.content
+                    if isinstance(content, str):
+                        chunks.append(content)
+            finally:
+                if cancelled.is_set():
+                    close = getattr(response, "close", None)
+                    if callable(close):
+                        close()
+            if cancelled.is_set():
+                return ""
+            answer = "".join(chunks).strip()
     except _OllamaAPIError as error:
         if error.status_code == 404:
             raise RuntimeError(
@@ -263,7 +377,6 @@ def _call_qwen(system_prompt, user_prompt, *, temperature=0.2, max_tokens=256):
             f"Não foi possível comunicar com o Ollama local: {error}"
         ) from error
 
-    answer = response.message.content.strip()
     if not answer:
         raise RuntimeError(f"O modelo local {MODEL} retornou uma resposta vazia.")
     return answer
@@ -434,6 +547,15 @@ def validate_command(response, user_text=""):
         "MUSIC_PREVIOUS", "MUSIC_CURRENT",
         "WHATSAPP_STATUS", "WHATSAPP_DISCONNECT",
         "POWEROFF", "REBOOT", "UNKNOWN",
+        "BROWSER_READ", "BROWSER_RESULTS", "BROWSER_LINKS",
+        "BROWSER_STRUCTURE", "BROWSER_BACK", "BROWSER_FORWARD",
+        "BROWSER_REFRESH", "BROWSER_NEW_TAB", "BROWSER_CLOSE_TAB",
+        "BROWSER_CLOSE", "BROWSER_URL", "BROWSER_TITLE",
+        "AUTONOMY_STATUS", "AUTONOMY_LEARNED_TODAY", "AUTONOMY_STUDYING",
+        "AUTONOMY_DISCOVERIES", "AUTONOMY_PROJECTS", "AUTONOMY_DO_ONE",
+        "AUTONOMY_PAUSE", "AUTONOMY_RESUME", "AUTONOMY_STOP",
+        "AUTONOMY_LUCAS_SEARCH", "AUTONOMY_LUCAS_HISTORY", "INTEREST_LIST",
+        "AUTONOMY_GITHUB_SEARCH",
     }
     if command in no_argument_commands:
         return command
@@ -467,6 +589,68 @@ def validate_command(response, user_text=""):
     if command.startswith("SEARCH_WEB|"):
         query = command.partition("|")[2].strip()
         return command if query and len(query) <= 500 else "UNKNOWN"
+    if command.startswith("BROWSER_OPEN|"):
+        target = command.partition("|")[2].strip()
+        return command if target and len(target) <= 500 else "UNKNOWN"
+    if command.startswith("BROWSER_SEARCH|"):
+        query = command.partition("|")[2].strip()
+        return command if query and len(query) <= 500 else "UNKNOWN"
+    if command.startswith("BROWSER_CLICK_TEXT|"):
+        text = command.partition("|")[2].strip()
+        return command if text and len(text) <= 240 else "UNKNOWN"
+    if command.startswith("BROWSER_CLICK|"):
+        selector = command.partition("|")[2].strip()
+        return command if selector and len(selector) <= 500 else "UNKNOWN"
+    if command.startswith("BROWSER_RESULT|"):
+        number = command.partition("|")[2].strip()
+        return command if re.fullmatch(r"[1-9]\d{0,2}", number) else "UNKNOWN"
+    if command.startswith("BROWSER_TYPE|") or command.startswith("BROWSER_CLEAR_TYPE|"):
+        parts = command.split("|", 2)
+        if len(parts) == 3 and parts[1].strip() and parts[2].strip():
+            if len(parts[1]) <= 500 and len(parts[2]) <= 2000:
+                return command
+        return "UNKNOWN"
+    if command.startswith("BROWSER_READ_ELEMENT|"):
+        selector = command.partition("|")[2].strip()
+        return command if selector and len(selector) <= 500 else "UNKNOWN"
+    if command.startswith("BROWSER_SWITCH_TAB|"):
+        number = command.partition("|")[2].strip()
+        return command if re.fullmatch(r"[1-9]\d{0,2}", number) else "UNKNOWN"
+    if command.startswith("BROWSER_SCROLL|"):
+        parts = command.split("|", 2)
+        if len(parts) == 3 and parts[1].strip() and re.fullmatch(r"\d{1,5}", parts[2].strip()):
+            return command
+        return "UNKNOWN"
+    if command.startswith("BROWSER_PRESS|"):
+        key = command.partition("|")[2].strip()
+        return command if key and len(key) <= 40 else "UNKNOWN"
+    if command.startswith("BROWSER_SUBMIT|"):
+        selector = command.partition("|")[2].strip()
+        return command if selector and len(selector) <= 500 else "UNKNOWN"
+    if command.startswith("BROWSER_SELECT|"):
+        parts = command.split("|", 2)
+        if len(parts) == 3 and parts[1].strip() and parts[2].strip():
+            return command
+        return "UNKNOWN"
+    if command.startswith("BROWSER_DOUBLE_CLICK|") or command.startswith("BROWSER_HOVER|"):
+        selector = command.partition("|")[2].strip()
+        return command if selector and len(selector) <= 500 else "UNKNOWN"
+    if command.startswith("INTEREST_ADD|") or command.startswith("INTEREST_REMOVE|"):
+        subject = command.partition("|")[2].strip()
+        return command if subject and len(subject) <= 160 else "UNKNOWN"
+    if command.startswith("AUTONOMY_LEARN|"):
+        subject = command.partition("|")[2].strip()
+        return command if subject and len(subject) <= 240 else "UNKNOWN"
+    if command.startswith("INTEREST_CORRECT|"):
+        parts = command.split("|", 2)
+        if len(parts) == 3 and parts[1].strip() and parts[2].strip():
+            return command if len(parts[1]) <= 160 and len(parts[2]) <= 160 else "UNKNOWN"
+        return "UNKNOWN"
+    if command.startswith("INTEREST_PROGRESS|"):
+        parts = command.split("|", 2)
+        if len(parts) == 3 and parts[1].strip() and parts[2].strip():
+            return command if len(parts[1]) <= 160 and len(parts[2]) <= 120 else "UNKNOWN"
+        return "UNKNOWN"
     if command.startswith("GET_MEMORY|"):
         key = command.partition("|")[2].strip()
         return command if key and len(key) <= 100 else "UNKNOWN"

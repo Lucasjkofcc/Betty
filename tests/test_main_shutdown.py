@@ -1,8 +1,11 @@
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from betty import main
+from betty.skills import autonomy
 
 
 class FakeThread:
@@ -50,6 +53,9 @@ class MainShutdownTests(unittest.TestCase):
         shutdown_requested.set()
         monitor = FakeResourceMonitor()
         with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(autonomy.memory, "MEMORY_FILE", Path(temp_dir) / "memory.json"),
+            patch.object(main, "_autonomy_manager", None),
             patch.object(main, "is_android", return_value=False),
             patch.object(main, "shutdown_requested", shutdown_requested),
             patch.object(main, "initialize_application_index"),
@@ -59,13 +65,14 @@ class MainShutdownTests(unittest.TestCase):
             patch.object(main, "voice_listener_thread", None),
             patch.object(main.threading, "Thread", FakeThread),
             patch("betty.sync_service.get_sync", return_value=(None, None)),
+            patch("betty.sync_service.enqueue_upsert"),
             patch("betty.sync_service.shutdown_sync", return_value=True) as shutdown_sync,
             patch("betty.resource_monitor.ResourceMonitor", return_value=monitor),
         ):
             main.run()
 
         stop_index.assert_called_once()
-        shutdown_sync.assert_called_once()
+        shutdown_sync.assert_called_once_with(timeout=8.0, full_sync=True)
         monitor.stop.assert_called_once()
         monitor.record_shutdown_result.assert_called_once_with(True)
 
