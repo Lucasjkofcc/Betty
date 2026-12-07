@@ -1,7 +1,9 @@
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
+import webbrowser
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -102,27 +104,32 @@ def _launch_application(application: Application, arguments: list[str]) -> None:
     )
 
 
+def _open_whatsapp_web() -> str:
+    try:
+        if not webbrowser.open(WHATSAPP_URL, new=2):
+            return "Não consegui abrir o WhatsApp Web no navegador padrão."
+    except (OSError, webbrowser.Error) as error:
+        return f"Erro ao abrir o WhatsApp Web: {error}"
+    return "Abrindo o WhatsApp Web no navegador padrão."
+
+
 def open_program(program: str) -> str:
     program = program.strip()
-    is_whatsapp = program.casefold() == "whatsapp"
-    target = "firefox" if is_whatsapp else program
-    arguments = [WHATSAPP_URL] if is_whatsapp else []
+    if program.casefold() == "whatsapp":
+        return _open_whatsapp_web()
 
     try:
         index = get_application_index()
-        applications = index.search(target)
+        applications = index.search(program)
         if not applications:
-            applications = index.discover_targeted(target)
+            applications = index.discover_targeted(program)
         if not applications:
             return f"Não encontrei o aplicativo {program} instalado."
-        if len(applications) > 1:
-            names = ", ".join(application.name for application in applications[:5])
-            return f"Encontrei mais de um aplicativo para {program}: {names}."
 
         application = applications[0]
         if not _application_is_available(application):
             index.remove(application.app_id)
-            applications = index.discover_targeted(target)
+            applications = index.discover_targeted(program)
             if not applications:
                 return f"Não encontrei o aplicativo {program} instalado."
             application = applications[0]
@@ -130,15 +137,148 @@ def open_program(program: str) -> str:
                 index.remove(application.app_id)
                 return f"Não encontrei o aplicativo {program} instalado."
 
-        _launch_application(application, arguments)
+        _launch_application(application, [])
         return f"Abrindo {program}. eu diria"
     except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
         return f"Erro ao abrir o programa {program}: {error}"
 
 
+def _application_process_names(application: Application) -> list[str]:
+    names = []
+    seen = set()
+    generic_launchers = {
+        "cmd",
+        "env",
+        "explorer",
+        "flatpak",
+        "java",
+        "python",
+        "python3",
+        "sh",
+        "snap",
+    }
+
+    if application.launch_kind not in {
+        "shortcut",
+        "windows-store",
+        "mac-application",
+    }:
+        executable = Path(application.command[0])
+        executable_name = (
+            executable.stem if executable.suffix else executable.name
+        )
+        if executable_name.casefold() not in generic_launchers:
+            names.append(executable_name)
+
+    names.extend((application.name, *application.aliases))
+    process_names = []
+    for candidate in names:
+        candidate_path = Path(candidate)
+        name = (
+            candidate_path.stem
+            if candidate_path.suffix.casefold() in {".exe", ".com"}
+            else candidate_path.name
+        )
+        if (
+            name
+            and name.casefold() not in generic_launchers
+            and re.fullmatch(r"[\w .-]+", name)
+            and name.casefold() not in seen
+        ):
+            process_names.append(name)
+            seen.add(name.casefold())
+    return process_names
+
+
+def _request_application_close(application: Application) -> bool:
+    if application.platform == "windows":
+        powershell = shutil.which("powershell.exe") or "powershell.exe"
+        names = _application_process_names(application)
+        if not names:
+            return False
+        powershell_names = ", ".join(
+            "'" + name.replace("'", "''") + "'" for name in names
+        )
+        script = (
+            f"$names = @({powershell_names}); $requested = $false; "
+            "foreach ($name in $names) { "
+            "Get-Process -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.ProcessName -eq $name } | "
+            "ForEach-Object { if ($_.CloseMainWindow()) { $requested = $true } } "
+            "}; if ($requested) { exit 0 } else { exit 1 }"
+        )
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        return result.returncode == 0
+
+    if application.platform == "macos":
+        app_name = application.name.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'tell application "{app_name}" to quit'
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        return result.returncode == 0
+
+    if application.platform == "linux":
+        pkill = shutil.which("pkill")
+        if not pkill:
+            raise RuntimeError("Não encontrei pkill para fechar aplicativos.")
+        for name in _application_process_names(application):
+            result = subprocess.run(
+                [pkill, "-TERM", "-x", "-i", name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if result.returncode == 0:
+                return True
+        return False
+
+    raise RuntimeError(
+        f"Fechar aplicativos não é compatível com {application.platform}."
+    )
+
+
+def close_program(program: str) -> str:
+    program = program.strip()
+    try:
+        index = get_application_index()
+        applications = index.search(program)
+        if not applications:
+            applications = index.discover_targeted(program)
+        if not applications:
+            return f"Não encontrei o aplicativo {program} instalado."
+
+        application = applications[0]
+        if _request_application_close(application):
+            return f"Fechei {application.name}."
+        return f"O aplicativo {application.name} não está aberto ou não pôde ser fechado."
+    except (
+        OSError,
+        sqlite3.Error,
+        RuntimeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as error:
+        return f"Erro ao fechar o programa {program}: {error}"
+
+
 def open_personal_site(site: str) -> str:
     """Open a personal site with the user's normal Firefox profile."""
     target_url = _normalize_personal_site(site)
+    if target_url == WHATSAPP_URL:
+        return _open_whatsapp_web()
+
     try:
         index = get_application_index()
         applications = index.search("firefox")

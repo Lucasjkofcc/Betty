@@ -19,6 +19,7 @@ _EXPORTS = {
     "MicrophoneError": ("stt", "MicrophoneError"),
     "WakeWordConfigurationError": ("stt", "WakeWordConfigurationError"),
     "open_program": ("program", "open_program"),
+    "close_program": ("program", "close_program"),
     "open_personal_site": ("program", "open_personal_site"),
     "open_steam_game": ("program", "open_steam_game"),
     "search_web": ("web", "search_web"),

@@ -78,6 +78,16 @@ class CriticalActionConfirmationTests(unittest.TestCase):
 
         classify.assert_not_called()
 
+    def test_close_program_command_routes_the_application_name(self):
+        with (
+            patch.object(main, "classify", return_value="CLOSE_PROGRAM discord"),
+            patch.object(main, "close_program") as close,
+            patch.object(main, "responder"),
+        ):
+            main._processar_comando("feche discord")
+
+        close.assert_called_once_with("discord")
+
     def test_browser_search_uses_waiting_search_helper_and_reports_results(self):
         results = [
             {

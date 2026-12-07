@@ -143,6 +143,7 @@ CREATE_REMINDER|AAAA-MM-DDTHH:MM|daily|descrição
 CREATE_REMINDER|AAAA-MM-DDTHH:MM|weekly|descrição
 COMPLETE_REMINDER|id
 OPEN_PROGRAM nome do aplicativo instalado
+CLOSE_PROGRAM nome do aplicativo instalado
 OPEN_GAME nome do jogo
 SEARCH_WEB|consulta
 BROWSER_OPEN|site ou URL
@@ -197,9 +198,13 @@ UNKNOWN
 
 Regras:
 - Use OPEN_PROGRAM para qualquer aplicativo instalado solicitado; não limite a
-  nomes de exemplos. Para sites ou serviços como YouTube, Gmail, GitHub,
-  Instagram, Spotify e WhatsApp, use BROWSER_OPEN mesmo que exista um
-  aplicativo de desktop. Use OPEN_GAME apenas para jogos Steam.
+  nomes de exemplos, inclusive Spotify e Discord. Não substitua um aplicativo
+  instalado pelo respectivo site. Para abrir o WhatsApp, use BROWSER_OPEN|whatsapp
+  para abrir o WhatsApp Web. Use BROWSER_OPEN para outros sites ou URLs pedidos
+  explicitamente. Use OPEN_GAME apenas para jogos Steam.
+- Use CLOSE_PROGRAM para fechar qualquer aplicativo instalado solicitado,
+  usando o nome do aplicativo. Use BROWSER_CLOSE apenas para fechar o Firefox
+  da Betty.
 - Use MUSIC_* somente para reprodução de música e WHATSAPP_* somente para
   mensagens WhatsApp. Nunca invente telefone, contato ou resultado de envio.
 - WHATSAPP_PREPARE separa destino e texto da mensagem. Não inclua o nome do
@@ -213,9 +218,9 @@ Regras:
   uma janela. Reserve BROWSER_SEARCH para automação solicitada explicitamente
   no Firefox da Betty, como abrir resultados para continuar interagindo com eles.
 - Use READ_SCREEN somente quando pedirem para ler ou descrever a tela.
-- Use BROWSER_OPEN para abrir um site no Firefox normal/perfil pessoal do
-  usuário (por exemplo, "abra o youtube"). Use BROWSER_SEARCH para pesquisas
-  que devem abrir resultados no Firefox da Betty para automação.
+- Use BROWSER_OPEN para abrir explicitamente um site no Firefox normal/perfil
+  pessoal do usuário. Use BROWSER_SEARCH para pesquisas que devem abrir
+  resultados no Firefox da Betty para automação.
   BROWSER_RESULT abre resultado numerado apresentado anteriormente.
 - Use BROWSER_READ para ler a página aberta no Firefox, não a tela do sistema.
 - Use AUTONOMY_* quando a pessoa perguntar sobre os estudos, aprendizados,
@@ -580,6 +585,8 @@ def validate_command(response, user_text=""):
     if re.fullmatch(r"VOLUME_(?:UP|DOWN) (?:100|[1-9]\d?)%?", command):
         return command
     if re.fullmatch(r"OPEN_PROGRAM .{1,120}", command):
+        return command
+    if re.fullmatch(r"CLOSE_PROGRAM .{1,120}", command):
         return command
     if re.fullmatch(r"OPEN_GAME .{1,120}", command):
         return command

@@ -35,6 +35,7 @@ else:
         volume_down,
         mute,
         open_program,
+        close_program,
         open_personal_site,
         open_steam_game,
         search_web,
@@ -1184,6 +1185,11 @@ def _processar_comando(comando):
             resultado = open_program(programa)
 
             responder(resultado)
+
+    elif acao.startswith("CLOSE_PROGRAM"):
+        partes = acao.split(maxsplit=1)
+        if len(partes) > 1:
+            responder(close_program(partes[1]))
 
     elif acao.startswith("OPEN_GAME"):
         jogo = acao.split(" ", 1)[1]

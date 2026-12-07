@@ -32,6 +32,10 @@ class QwenTests(unittest.TestCase):
             result = qwen.classify("abra o Zed")
 
         self.assertEqual("OPEN_PROGRAM zed", result)
+        self.assertEqual(
+            "CLOSE_PROGRAM discord",
+            qwen.validate_command("CLOSE_PROGRAM discord"),
+        )
         self.assertEqual(1, len(client.calls))
 
     def test_ollama_client_is_created_lazily_and_reused(self):
