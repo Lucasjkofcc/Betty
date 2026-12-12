@@ -37,7 +37,9 @@ def parse_simple_reminder(
     """Parse common Portuguese relative and local-calendar reminder expressions."""
     cleaned = _COMMAND_PREFIX.sub("", text.strip(), count=1)
     normalized = _normalize(cleaned)
-    current = datetime.now().astimezone() if now is None else now.astimezone()
+    # Preserve the caller-provided timezone.  Converting it to the machine's
+    # timezone here changes explicit calendar times when the runner uses UTC.
+    current = datetime.now().astimezone() if now is None else now
 
     relative = _RELATIVE.search(normalized)
     if relative:
