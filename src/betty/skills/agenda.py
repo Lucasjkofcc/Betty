@@ -138,12 +138,27 @@ def create_reminder(
     except ValueError as error:
         raise ValueError("A data e o horário do lembrete são inválidos.") from error
 
-    due = _local_time(due)
+    if now is not None and now.tzinfo is not None:
+        # A caller-provided ``now`` is authoritative for deterministic
+        # scheduling (including tests). Compare calendar wall times in that
+        # timezone instead of converting them to the runner's timezone.
+        if due.tzinfo is not None:
+            due = due.astimezone(now.tzinfo).replace(tzinfo=None)
+        else:
+            due = due.replace(tzinfo=None)
+    else:
+        due = _local_time(due)
     if not isinstance(recurrence, str) or recurrence not in RECURRENCES:
         raise ValueError("A recorrência deve ser única, diária ou semanal.")
     if not title.strip():
         raise ValueError("O lembrete precisa ter uma descrição.")
-    current_time = datetime.now() if now is None else _local_time(now)
+    current_time = (
+        datetime.now()
+        if now is None
+        else now.replace(tzinfo=None)
+        if now.tzinfo is not None
+        else now
+    )
     if due <= current_time:
         raise ValueError("A data e o horário precisam estar no futuro.")
 
