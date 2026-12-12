@@ -276,7 +276,6 @@ class ResourceMonitor:
         for resource in tuple(self._active_incidents):
             if self._is_recovered(resource, values):
                 duration = now - self._active_incidents.pop(resource)
-                self._alerted_incidents.discard(resource)
                 self._record(
                     f"incidente_recuperado_duracao={duration:.1f}s",
                     resource,
@@ -285,10 +284,14 @@ class ResourceMonitor:
                 self._cooldown_until = now + self.recovery_cooldown
 
         for resource, (value, limit) in self._critical_resources(values).items():
-            if resource in self._active_incidents or now < self._cooldown_until:
+            if resource in self._active_incidents or (
+                self._cooldown_until > 0 and now <= self._cooldown_until
+            ):
                 continue
             if self._is_over_limit(resource, values):
                 self._active_incidents[resource] = now
+                if now >= self._cooldown_until:
+                    self._alerted_incidents.discard(resource)
                 self._record("limite_ultrapassado", resource, values)
 
         for resource, started in tuple(self._active_incidents.items()):

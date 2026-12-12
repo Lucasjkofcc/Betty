@@ -599,8 +599,9 @@ def _search_native_contacts(contact_name: str) -> list[dict]:
 }}
 """
     raw = _cdp_evaluate(page, f"({candidates_script})()", timeout=5)
-    matches = _filter_contact_matches(raw if isinstance(raw, list) else [], contact_name, "chat_list")
-    return matches or _search_contact_picker(page, contact_name)
+    return _filter_contact_matches(
+        raw if isinstance(raw, list) else [], contact_name, "chat_list"
+    )
 
 
 def _open_contact_picker_result(page: dict, index: int) -> bool:
@@ -737,11 +738,10 @@ def prepare_whatsapp_message(contact_name: str, message: str) -> dict:
             source="contacts_picker",
             selected_result=matches[0],
         )
-    return _prepare_native_conversation(
-        contact,
-        message,
-        selected_result=matches[0],
-    )
+    # Keep the chat-list path compatible with callers that mock the
+    # conversation preparation helper, while it performs its own fresh lookup
+    # before opening the selected row.
+    return _prepare_native_conversation(contact, message)
 
 
 def search_whatsapp_contacts(contact_name: str) -> list[str]:
