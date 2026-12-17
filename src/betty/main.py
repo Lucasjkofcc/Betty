@@ -234,6 +234,19 @@ def _history_context():
 
 
 
+_output = threading.local()
+_command_lock = threading.RLock()
+
+
+def _emit(texto):
+    """Fala a resposta, ou entrega ao destino remoto (ex.: Discord) se houver."""
+    sink = getattr(_output, "sink", None)
+    if sink is not None:
+        sink(texto)
+    else:
+        speak(texto)
+
+
 def responder(texto, *, personalizar=True, fala=None):
     if texto is None:
         return
@@ -241,6 +254,11 @@ def responder(texto, *, personalizar=True, fala=None):
     if _active_user_thread_id == threading.get_ident():
         _append_history("Betty", resposta)
     print(f"[Betty] {resposta}")
+
+    sink = getattr(_output, "sink", None)
+    if sink is not None:
+        sink(resposta)
+        return
 
     pausar_temporario()
 
@@ -804,6 +822,17 @@ def _processar_comando(comando):
             responder(f"Não consegui desconectar a conta: {error}", personalizar=False)
         return
 
+    is_login_command = (
+        normalized_sync == "login" or normalized_sync.startswith("login ")
+        or normalized_sync == "cadastro" or normalized_sync.startswith("cadastro ")
+    )
+    if is_login_command and getattr(_output, "sink", None) is not None:
+        responder(
+            "Login e cadastro só pelo terminal; não vou pedir senha pelo Discord.",
+            personalizar=False,
+        )
+        return
+
     if normalized_sync == "login" or normalized_sync.startswith("login ") or normalized_sync == "cadastro" or normalized_sync.startswith("cadastro "):
         parts = comando.strip().split(maxsplit=2)
         email = parts[1].strip() if len(parts) >= 2 else ""
@@ -1238,7 +1267,7 @@ def _processar_comando(comando):
         print(f"[Betty] {resumo}")
         log_event("search_completed", result_count=len(resultados), response_length=len(resumo))
         _append_history("Betty", resumo)
-        speak(resumo)
+        _emit(resumo)
     elif acao.startswith("SAVE_MEMORY|"):
         comando_lower = comando.lower().strip()
 
@@ -1652,31 +1681,48 @@ def _processar_comando(comando):
 
         print(f"[Betty] {resposta}")
         _append_history("Betty", resposta)
-        speak(resposta)
+        _emit(resposta)
 
 
 def processar_comando(comando):
     global _active_user_thread_id
-    if _autonomy_manager is not None:
-        _autonomy_manager.interrupt()
-    task_in_progress.set()
-    previous_user_thread_id = _active_user_thread_id
-    _active_user_thread_id = threading.get_ident()
-
-    try:
-        mensagem_retorno = register_interaction()
-        if mensagem_retorno:
-            print(f"[Betty] {mensagem_retorno}")
-            speak(mensagem_retorno)
+    with _command_lock:
+        if _autonomy_manager is not None:
+            _autonomy_manager.interrupt()
+        task_in_progress.set()
+        previous_user_thread_id = _active_user_thread_id
+        _active_user_thread_id = threading.get_ident()
 
         try:
-            observe_interest_message(comando)
-        except (OSError, RuntimeError, ValueError) as error:
-            print(f"[Betty Autonomy] Não consegui atualizar o perfil de interesses: {error}")
-        _processar_comando(comando)
-    finally:
-        _active_user_thread_id = previous_user_thread_id
-        task_in_progress.clear()
+            mensagem_retorno = register_interaction()
+            if mensagem_retorno:
+                print(f"[Betty] {mensagem_retorno}")
+                _emit(mensagem_retorno)
+
+            try:
+                observe_interest_message(comando)
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f"[Betty Autonomy] Não consegui atualizar o perfil de interesses: {error}")
+            _processar_comando(comando)
+        finally:
+            _active_user_thread_id = previous_user_thread_id
+            task_in_progress.clear()
+
+
+def executar_comando_remoto(comando):
+    """Roda um comando como se fosse digitado, mas devolve as respostas em vez de falar.
+
+    Usado pelo Discord: abrir programa, mídia, lembretes, conversa etc. passam
+    pelo mesmo caminho do terminal/voz. Retorna a lista de respostas da Betty.
+    """
+    respostas = []
+    with _command_lock:
+        _output.sink = respostas.append
+        try:
+            processar_comando(comando)
+        finally:
+            _output.sink = None
+    return respostas
 
 
 def _listen_for_voice_command():
@@ -1902,6 +1948,11 @@ def run():
         daemon=True,
     )
     attention_thread.start()
+    try:
+        from .skills.discordia import start_discord
+        start_discord(executar_comando_remoto)
+    except Exception as error:
+        print(f"[Betty] Integração com o Discord indisponível: {error}")
     reminder_thread = threading.Thread(
         target=monitor_reminders,
         args=(

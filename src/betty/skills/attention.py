@@ -207,6 +207,24 @@ _last_phrase = None
 _last_night_reminder: tuple[date, int] | None = None
 _last_uptime_level = -1
 _lock = threading.Lock()
+_listeners: list[Callable[[str], object]] = []
+
+
+def add_attention_listener(listener: Callable[[str], object]) -> None:
+    """Registra um destino extra (ex.: Discord) para os avisos de atenção."""
+    with _lock:
+        if listener not in _listeners:
+            _listeners.append(listener)
+
+
+def _notify_listeners(message: str) -> None:
+    with _lock:
+        listeners = list(_listeners)
+    for listener in listeners:
+        try:
+            listener(message)
+        except Exception as error:
+            print(f"[Betty] Falha ao repassar aviso de atenção: {error}")
 
 
 def _level_for_idle(idle_time: float) -> int:
@@ -361,6 +379,7 @@ def monitor_attention(
 
         if message:
             print(f"[Betty] {message}")
+            _notify_listeners(message)
             speak(message)
 
         time.sleep(CHECK_INTERVAL)

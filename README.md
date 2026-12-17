@@ -572,3 +572,22 @@ Android expuser sensores térmicos. Bateria usa o `psutil` no desktop e,
 opcionalmente, `termux-battery-status` (Termux:API) no Android. Se a Termux:API
 não estiver disponível, a Betty informa que a leitura de bateria não está
 disponível.
+
+## Discord
+
+A Betty pode ser usada pelo Discord com um bot próprio (não usa o projeto `discord_integration`).
+
+Variáveis no `.env`:
+
+```
+BETTY_DISCORD_TOKEN=...        # token do bot da Betty
+BETTY_DISCORD_CHANNEL_ID=...   # canal onde ela reclama (attention)
+BETTY_DISCORD_OWNER_ID=...     # seu ID; só você usa o !betty
+```
+
+- `!betty <texto>` passa pelo mesmo roteador do terminal/voz: abrir programa, mídia, lembretes, pesquisa, conversa etc. As respostas voltam no Discord e a Betty **não fala em voz alta** nesses comandos. Comando sem resposta em texto (ex.: pular música) recebe ✅.
+- Sem `BETTY_DISCORD_OWNER_ID` ela só conversa; nenhuma ação é executada no PC.
+- `login`/`cadastro` ficam bloqueados pelo Discord (pedem senha no terminal).
+- Desligar/reiniciar continuam exigindo confirmação: `!betty confirmar desligamento`.
+- Os avisos do `attention` (ociosidade, madrugada, uptime) também são enviados ao Discord.
+- Ative **Message Content Intent** no Developer Portal.
