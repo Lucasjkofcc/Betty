@@ -4,7 +4,7 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 
 ## Requisitos
 
-- Python 3.14+
+- Python 3.13+
 - uv
 - Ollama
 - Modelos instalados no Ollama:
