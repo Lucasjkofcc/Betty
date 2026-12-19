@@ -1,6 +1,94 @@
 # Estado do projeto Betty
 
-Última atualização: 2026-12-18 (rodada 2).
+Última atualização: 2026-12-19 (rodada 3).
+
+## Rodada 3: avatar, área de transferência, pacotes, autonomia ociosa, contexto, painel e logs
+
+### Avatar visual (PNGTuber), `src/betty/avatar/`
+- **Camadas.** `estado` (humor real + fala + pensando/ocupada/sono/reação/manual → expressão), `config` (preferências salvas em `<dados>/avatar/config.json`, status em `status.json`), `assets` (validação de PNG, fallback, conjuntos externos), `placeholder` (rostos neutros gerados em Python puro), `protocolo` (linhas JSON), `animacao` (núcleo comum: timers, piscar, respiração, flutuação, boca, arrastar, menu), `backend_gtk`, `backend_tk`, `renderer` (processo separado + escolha do backend) e `servico` (supervisão, ganchos, configuração ao vivo).
+- **Ganchos não invasivos.** Ouvintes de fala em `skills/tts_state.py`, avisados pelo `tts.py` no início, no fim, na interrupção e no erro, e ouvintes em `humor.Mood`. O personagem não mudou.
+- **Integração.** `servicos.start_avatar` (só abre janela se ativado e com tela), reações a lembrete e a tarefa concluída, encerramento que mata o renderizador, Feature `avatar` (4 quadros/s no perfil econômico), comandos em `commands/avatar.py`, `betty avatar ...` no CLI e variáveis `BETTY_AVATAR_*` no catálogo.
+- **Backend no Linux: GTK3 do Python do sistema (python3-gi), via XWayland.**
+  - O Tk com recorte XShape foi testado no COSMIC. O compositor pinta de preto ou cinza a área recortada, então não serve para transparência.
+  - O GTK com visual RGBA deu transparência real.
+  - O ambiente tinha `GDK_BACKEND=wayland,x11`. O backend força `x11`, porque no Wayland puro a janela não se posiciona.
+- **Backend no Windows: Tk com `-transparentcolor`.** Não testado numa máquina Windows.
+- **Verificado na tela (COSMIC, XWayland), com capturas recortadas na região do avatar.**
+  - As 12 expressões, com a boca animando e transparência real.
+  - Janela por cima do terminal.
+  - `betty avatar testar` sem erros.
+- **Medido (Ryzen 5 5500, 15,5 GiB, COSMIC), renderizador GTK, 8 s por estado.**
+  - RSS: 55 MiB.
+  - CPU de um núcleo: 0,3% visível parado, 0,8% falando, 0,0% oculto.
+  - Não medido no Inspiron 7580.
+- **Não verificado: cliques atravessando as áreas transparentes no COSMIC.** A região de entrada é aplicada, mas não havia ferramenta para simular o clique.
+
+### Área de transferência
+- `skills/clipboard.py`: wl-copy/wl-paste, xclip/xsel, PowerShell, pbcopy e Termux, nessa ordem; colar via wtype/ydotool/xdotool/SendKeys.
+- `commands/area_transferencia.py`: copiar resultado de pesquisa ou texto literal, copiar a última resposta, "procure X e cole aqui", ler, resumir/traduzir/explicar/corrigir o que foi copiado, limpar.
+- `qwen.short_answer` extrai só o valor e recusa números que não estão nos resultados.
+- Neste PC não há `wl-clipboard` (só `xsel`, que funciona via XWayland) nem `wtype`/`ydotool`. Instalar com "instala o pacote wl-clipboard".
+
+### Pacotes e atualização (`skills/pacotes.py`, `commands/pacotes.py`)
+- Detecta apt, dnf, yum, pacman, zypper, apk, xbps, emerge, pkg, winget e brew. Valida os nomes e confere se o pacote existe.
+- Sempre pede **confirmar atualização/instalação**. Roda em segundo plano dentro de `heavy_task`, com log em `pacotes.log`.
+- **Permissão sem pedir sudo no terminal.**
+  - root, ou `sudo -n` (regra NOPASSWD / credencial em cache), ou `pkexec` (janela do polkit).
+  - Sem nenhum desses, explica e mostra o comando.
+- Nenhum comando de pacote foi executado de verdade nesta rodada (só testes com mocks).
+
+### Autonomia quando o PC fica parado (`autonomia_ociosa.py`)
+- `BETTY_IDLE_AUTONOMY_ENABLED` (padrão ligado) e `BETTY_IDLE_AUTONOMY_MINUTES` (padrão 15).
+- Uma atividade por ausência, interrompida quando o usuário volta.
+- Regras do dono:
+  - pode disparar jogando, em chamada do Discord, com WhatsApp ou Spotify;
+  - não dispara em reunião nem com YouTube/vídeo.
+- Respeita pausa/desligamento da autonomia pelo usuário, limite diário, pouca memória e perfil.
+
+### Contexto
+- `Context.activity`: jogando, em reunião, em chamada, assistindo vídeo, inativo, programando, ouvindo música, tela bloqueada, usando o computador.
+- Vídeo e música via `playerctl` (MPRIS). Programando: IDE/editor aberto.
+- Novo comando "o que eu estou fazendo?".
+
+### Painel
+- Caixa "Conversa": `POST /api/mensagem` usa `executar_comando_remoto`, o mesmo caminho do Discord.
+- Exige token. As respostas aparecem como texto puro e há a opção de a Betty falar.
+
+### Terminal mais limpo
+- `app_logging.quiet_third_party()` roda antes de importar NeMo/Kokoro/PyTorch.
+  - Desliga barras de progresso do HF e avisos.
+  - Passa para ERROR os loggers de NeMo, OneLogger, Lightning, transformers e loguru do Kokoro.
+  - `BETTY_VERBOSE=1` volta ao modo antigo.
+- O `aplay` não escreve mais "underrun!!!" no terminal.
+  - Os engasgos continuam acontecendo, só não aparecem.
+  - Causa provável: CPU ocupada gerando a próxima frase; não investigado.
+
+### Por que o processo chega a ~2 GB
+Medido neste PC, com import e carga reais, sem tocar áudio. Valores em RSS:
+
+| Etapa | RSS |
+|---|---|
+| PyTorch | ~470 MiB |
+| `betty.main` | +145 MiB |
+| import do Kokoro | +320 MiB |
+| modelo Kokoro carregado | +660 MiB |
+| import do NeMo | +190 MiB |
+| **Total** | **≈1,77 GiB** |
+
+O Parakeet carregado não entra nessa conta: ainda não está baixado aqui. Pela contagem de parâmetros, são ~2,4 GB de pesos em fp32 a mais. Para reduzir:
+- descarregar Kokoro/Parakeet depois de um tempo ocioso;
+- carregar o Parakeet em meia precisão.
+
+As duas opções trocam RAM por latência e precisam de decisão do dono. Nada foi desligado.
+
+### Testes
+- **441 testes** passando nos três cenários: com PortAudio, sem PortAudio e sem servidor de áudio.
+  - Novos em `tests/test_avatar.py`: 44 testes.
+  - Novos em `tests/test_utilidades.py`: 37 testes.
+
+### Problemas conhecidos
+- **Discord aberto conta como "em chamada".** A detecção de reunião vem de antes desta rodada: app de chamada aberto e microfone em uso. O microfone da própria Betty conta como em uso, então com o Discord aberto o contexto tende a dizer "em chamada".
+- **Avatar oculto na pasta real.** O `config.json` real do avatar está com `visible: false`, gravado por uso anterior. Diga "mostra o avatar".
 
 ## Rodada 2: o que falta do roteiro, otimização e divisão do main.py
 

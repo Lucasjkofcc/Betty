@@ -242,6 +242,7 @@ def announce_reminders(lembretes):
             "criatura problemática, eu diria."
         )
         texto_final = b.finalizar_resposta(mensagem)
+        avatar_react("surprised", 2.0)
         b._notify_discord(f"⏰ {texto_final}")
         if context_silences_voice():
             from .sistema_operacional import notify
@@ -439,6 +440,15 @@ def start_background_services(battery_available: bool):
             record_healthy_startup()
 
     safe_thread(_healthy_snapshot, name="health-snapshot", stop_event=stop, max_restarts=0)
+    start_avatar(stop)
+    try:
+        from .autonomia_ociosa import enabled as idle_enabled, get_service as idle_service
+
+        if idle_enabled():
+            service = idle_service(lambda: b._autonomy_manager)
+            safe_thread(service.run, name="idle-autonomy", args=(stop,), stop_event=stop)
+    except Exception as error:
+        print(f"[Betty] Autonomia por inatividade indisponível: {error}")
     try:
         from .plugins import describe, start_all
 
@@ -447,6 +457,40 @@ def start_background_services(battery_available: bool):
             print(f"[Betty Plugins] {linha}")
     except Exception as error:
         print(f"[Betty] Plugins indisponíveis: {error}")
+
+
+# --- Avatar -----------------------------------------------------------------
+
+def start_avatar(stop) -> None:
+    """Serviço do avatar (leve; só abre a janela se estiver ativado e houver tela)."""
+    b = app()
+    if b.is_android() or stop.is_set():
+        return
+    try:
+        from .avatar.servico import get_service
+        from .skills.registry import safe_thread
+
+        service = get_service(providers={
+            # processando um comando e ainda não respondendo: rosto "pensando"
+            "thinking": lambda: b.task_in_progress.is_set() and not b.is_speaking.is_set(),
+            "busy": lambda: bool(b.screen_task_in_progress.is_set()
+                                 or features.heavy_task_owner() is not None),
+        })
+        safe_thread(service.run, name="avatar", args=(stop,), stop_event=stop)
+    except Exception as error:
+        print(f"[Betty Avatar] Indisponível: {error}")
+
+
+def avatar_react(kind: str, seconds: float = 1.5) -> None:
+    """Reação curta do avatar, se ele estiver rodando (nunca falha)."""
+    try:
+        from .avatar.servico import active_service
+
+        service = active_service()
+        if service is not None:
+            service.react(kind, seconds)
+    except Exception:
+        pass
 
 
 # --- Encerramento ------------------------------------------------------------
@@ -483,6 +527,13 @@ def shutdown_services(*, keyboard_shutdown: bool, text_input_thread=None):
         if b._resource_monitor.thread is not None:
             b._resource_monitor.thread.join(timeout=1)
     b.stop_application_index()
+    try:
+        from .avatar.servico import active_service
+
+        if active_service() is not None:
+            active_service().stop()  # fecha a janela e o processo do renderizador
+    except Exception as error:
+        print(f"[Betty Avatar] Falha ao encerrar: {error}")
     try:
         from .plugins import stop_all
 

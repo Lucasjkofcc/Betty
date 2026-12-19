@@ -74,10 +74,13 @@ def handler_for(acao: str):
 
 def text_handlers():
     """Comandos reconhecidos por frase, antes do roteador de IA (ordem importa)."""
-    from . import autonomia, conta, memoria, navegador, sistema_operacional, tarefas, voz
+    from . import (area_transferencia, autonomia, avatar, conta, memoria, navegador, pacotes,
+                   sistema_operacional, tarefas, voz)
     from ..plugins import plugin_text_handlers
 
-    return (voz.handle_text, conta.handle_text, tarefas.handle_text,
+    # pacotes primeiro: responde à sua própria confirmação ("confirmar instalação").
+    # avatar antes de voz: "modo silencioso do avatar" não é o modo silencioso da Betty.
+    return (pacotes.handle_text, avatar.handle_text, area_transferencia.handle_text, voz.handle_text, conta.handle_text, tarefas.handle_text,
             sistema_operacional.handle_text, navegador.handle_text, autonomia.handle_text,
             memoria.handle_text, *plugin_text_handlers())
 

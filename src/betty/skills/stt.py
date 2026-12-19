@@ -102,7 +102,12 @@ def get_model():
     global _model
     if _model is None:
         try:
+            from ..app_logging import quiet_nemo
+
+            quiet_nemo()  # antes do asr: o import dele já imprime avisos
             import nemo.collections.asr as nemo_asr
+
+            quiet_nemo()
         except ImportError as error:
             raise TranscriptionError(
                 "A dependência NVIDIA NeMo não está instalada. Execute 'uv sync' "

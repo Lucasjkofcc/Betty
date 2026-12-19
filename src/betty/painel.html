@@ -30,6 +30,13 @@
   .big { font-size:26px; font-weight:600; }
   .muted { color:var(--muted); }
   #msg { margin-left:auto; color:var(--accent); }
+  #conversa { grid-column:1/-1; }
+  #chat { max-height:320px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; margin-bottom:10px; }
+  .bolha { padding:6px 10px; border-radius:10px; max-width:80%; white-space:pre-wrap; word-break:break-word; }
+  .eu { align-self:flex-end; background:var(--accent); color:#111; }
+  .ela { align-self:flex-start; background:var(--line); }
+  #chatform { display:flex; gap:8px; align-items:center; }
+  #texto { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 9px; font:inherit; }
 </style>
 </head>
 <body>
@@ -39,6 +46,14 @@
   <span id="msg"></span>
 </header>
 <main>
+  <section id="conversa"><h2>Conversa</h2>
+    <div id="chat"><span class="muted">Mande uma mensagem como se digitasse no terminal da Betty.</span></div>
+    <form id="chatform" onsubmit="enviar(event)">
+      <input id="texto" autocomplete="off" maxlength="2000" placeholder="Escreva para a Betty…">
+      <label class="muted"><input type="checkbox" id="falar"> falar também</label>
+      <button type="submit">Enviar</button>
+    </form>
+  </section>
   <section><h2>Estado</h2><div id="estado"></div></section>
   <section><h2>Recursos</h2><div id="recursos"></div></section>
   <section><h2>Modelos carregados</h2><div id="modelos"></div></section>
@@ -60,6 +75,34 @@ async function acao(acao, extra = {}) {
                                       body: JSON.stringify({acao, ...extra})});
   const data = await r.json();
   $("msg").textContent = data.ok ? "✔ " + data.resultado : "✖ " + data.erro;
+  carregar();
+}
+
+function bolha(texto, quem) {
+  const chat = $("chat");
+  if (chat.querySelector(".muted")) chat.innerHTML = "";
+  const div = document.createElement("div");
+  div.className = "bolha " + quem;
+  div.textContent = texto;  // texto puro: nada de HTML vindo das respostas
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+  return div;
+}
+
+async function enviar(ev) {
+  ev.preventDefault();
+  const campo = $("texto"), texto = campo.value.trim();
+  if (!texto) return;
+  campo.value = "";
+  bolha(texto, "eu");
+  const espera = bolha("…", "ela");
+  try {
+    const r = await fetch("/api/mensagem", {method: "POST",
+      headers: {"Content-Type": "application/json", "X-Betty-Token": token},
+      body: JSON.stringify({texto, falar: $("falar").checked})});
+    const data = await r.json();
+    espera.textContent = data.ok ? data.respostas.join("\n") : "✖ " + data.erro;
+  } catch (e) { espera.textContent = "✖ Betty não responde"; }
   carregar();
 }
 

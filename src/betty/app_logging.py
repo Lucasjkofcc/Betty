@@ -2,6 +2,8 @@
 
 import json
 import logging
+import os
+import warnings
 from logging.handlers import RotatingFileHandler
 
 from .platform import betty_data_dir
@@ -42,3 +44,47 @@ def log_event(event: str, *, level: int = logging.INFO, **fields) -> None:
     except (TypeError, ValueError):
         details = "{}"
     LOGGER.log(level, "%s %s", event, details)
+
+
+_NOISY_LOGGERS = (
+    "nemo_logger", "nemo", "huggingface_hub", "transformers", "lightning", "lightning.pytorch",
+    "lightning_fabric", "pytorch_lightning", "torch", "urllib3", "httpx", "phonemizer", "kokoro",
+    "misaki", "numba", "matplotlib", "selenium", "WDM", "py.warnings", "lhotse", "nv_one_logger",
+    "nv_one_logger.api.config", "nv_one_logger.training_telemetry.api.training_telemetry_provider",
+)
+
+
+def quiet_third_party() -> bool:
+    """Tira do terminal principal o falatório das bibliotecas (download de
+    modelos, barras de progresso, avisos do NeMo/PyTorch). Os erros continuam
+    aparecendo; o resto vai para ``betty.log``. ``BETTY_VERBOSE=1`` desliga.
+    Chamar antes de importar as bibliotecas pesadas.
+    """
+    if os.environ.get("BETTY_VERBOSE", "").strip().lower() in {"1", "true", "sim", "on"}:
+        return False
+    for name, value in (("HF_HUB_DISABLE_PROGRESS_BARS", "1"), ("HF_HUB_VERBOSITY", "error"),
+                        ("TRANSFORMERS_VERBOSITY", "error"), ("TOKENIZERS_PARALLELISM", "false"),
+                        ("TQDM_DISABLE", "1"), ("PYTHONWARNINGS", "ignore")):
+        os.environ.setdefault(name, value)
+    warnings.filterwarnings("ignore")
+    configure_logging()
+    file_handlers = [h for h in LOGGER.handlers if getattr(h, "_betty_file_handler", False)]
+    for name in _NOISY_LOGGERS:
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.ERROR)
+        for handler in file_handlers:
+            if handler not in logger.handlers:
+                logger.addHandler(handler)
+    return True
+
+
+def quiet_nemo() -> None:
+    """O NeMo volta o próprio log para INFO ao ser importado: baixa de novo."""
+    if os.environ.get("BETTY_VERBOSE", "").strip().lower() in {"1", "true", "sim", "on"}:
+        return
+    try:
+        from nemo.utils import logging as nemo_logging
+
+        nemo_logging.setLevel(logging.ERROR)
+    except Exception:
+        pass

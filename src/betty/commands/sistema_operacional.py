@@ -244,9 +244,24 @@ def _pending_files(b, normalized):
     return False
 
 
+_CONTEXT = re.compile(r"^(?:betty )?(?:o que (?:eu )?(?:to|estou|tou) fazendo|qual (?:e )?o (?:meu )?contexto"
+                      r"|(?:me )?(?:diz|fala) o (?:meu )?contexto|contexto atual)$")
+
+
+def _context(b, normalized) -> bool:
+    if not _CONTEXT.match(normalized):
+        return False
+    from ..contexto import current_context
+
+    ctx = current_context(use_cache=False)
+    b.responder(f"Pelo que vejo daqui: {ctx.describe()}.", personalizar=False)
+    return True
+
+
 def handle_text(b, comando, normalized) -> bool:
     return (
-        _pending_files(b, normalized)
+        _context(b, normalized)
+        or _pending_files(b, normalized)
         or _windows(b, normalized)
         or _processes(b, normalized)
         or _brightness(b, normalized)

@@ -299,6 +299,128 @@ def cmd_docs(args) -> int:
     return 0
 
 
+def _avatar_value(field_type, raw: str):
+    if field_type in (bool, "bool"):
+        lowered = raw.strip().casefold()
+        if lowered not in {"1", "0", "true", "false", "sim", "nao", "não", "on", "off"}:
+            raise ValueError(f"use sim/não, não {raw!r}")
+        return lowered in {"1", "true", "sim", "on"}
+    if field_type in (float, "float"):
+        return float(raw.replace(",", "."))
+    if field_type in (int, "int"):
+        return int(raw)
+    return raw
+
+
+def _avatar_test(seconds: float) -> int:
+    """Abre o renderizador sozinho, percorre as expressões e simula fala."""
+    import threading
+
+    from .avatar import config as acfg
+    from .avatar.estado import EXPRESSIONS, VisualState
+    from .avatar.renderer import ProcessRenderer, display_available
+
+    ok, reason = display_available()
+    if not ok:
+        print(f"Não dá para abrir o avatar aqui: {reason}.")
+        return 1
+    events = []
+    ready = threading.Event()
+
+    def on_event(message):
+        events.append(message)
+        if message.get("ev") in ("ready", "error"):
+            ready.set()
+
+    renderer = ProcessRenderer(on_event)
+    config = acfg.load()
+    config.enabled = config.visible = True
+    if not renderer.start([config.to_message(), VisualState().to_message(), {"cmd": "show"}]):
+        print(f"Falhou: {renderer.last_error}")
+        return 1
+    ready.wait(10)
+    pid = renderer.pid
+    print(f"Renderizador PID {pid}: {next((e for e in events if e.get('ev') == 'ready'), events[:1])}")
+    passo = max(0.6, seconds / (len(EXPRESSIONS) + 2))
+    try:
+        for expression in EXPRESSIONS:
+            for talking in (False, True):
+                renderer.send(VisualState(expression=expression, talking=talking).to_message())
+                time.sleep(passo / 2)
+            print(f"  {expression}")
+        renderer.send({"cmd": "react", "kind": "surprised"})
+        time.sleep(passo)
+    finally:
+        renderer.stop()
+    erros = [e for e in events if e.get("ev") == "error"]
+    print("Encerrado." + (f" Erros: {erros}" if erros else " Sem erros."))
+    return 1 if erros else 0
+
+
+def cmd_avatar(args) -> int:
+    from dataclasses import fields
+
+    from .avatar import config as acfg
+    from .commands.avatar import describe_status
+
+    running = acfg.read_status() is not None
+    aplica = ("aplicado à Betty em execução" if running
+              else "vale quando a Betty iniciar (ela não está rodando agora)")
+    acao = args.acao
+    if acao == "status":
+        status = acfg.read_status()
+        if status is None:
+            from .avatar.renderer import display_available
+
+            config = acfg.load()
+            ok, reason = display_available()
+            print(describe_status({"ativado": config.enabled, "visivel": False,
+                                   "renderizador": "parado (a Betty não está rodando)",
+                                   "expressao": "-", "animacao": "-", "configuracao": config.__dict__,
+                                   "erro": "" if ok else reason}))
+        else:
+            print(describe_status(status))
+            print(f"  backend: {status.get('backend') or '-'}  PID do renderizador: "
+                  f"{status.get('pid_renderizador') or '-'}")
+        from .avatar.assets import AssetSet
+
+        try:
+            assets = AssetSet.load(acfg.load().assets).describe()
+            print(f"  imagens: {assets['pasta']} — {len(assets['expressoes'])} expressões"
+                  + (f"; ausentes: {', '.join(assets['ausentes'])}" if assets["ausentes"] else "")
+                  + (f"; erros: {'; '.join(assets['erros'])}" if assets["erros"] else ""))
+        except Exception as error:
+            print(f"  imagens: erro ao ler ({error})")
+        return 0
+    changes = {"ativar": {"enabled": True, "visible": True}, "desativar": {"enabled": False},
+               "mostrar": {"enabled": True, "visible": True}, "ocultar": {"visible": False}}
+    if acao in changes:
+        acfg.save(**changes[acao])
+        print(f"Avatar: {acao} ({aplica}).")
+        return 0
+    if acao == "testar":
+        return _avatar_test(float(args.chave or args.valor or 12))
+    # configuracao
+    types = {f.name: f.type for f in fields(acfg.AvatarConfig)}
+    if not args.chave:
+        config = acfg.load()
+        for name in types:
+            print(f"  {name} = {getattr(config, name)}")
+        print("Mude com: betty avatar configuracao <opção> <valor> "
+              "(ex.: scale 1.5, opacity 0.8, position superior-esquerdo, assets meu-conjunto)")
+        return 0
+    if args.chave not in types or args.valor is None:
+        print(f"Opções: {', '.join(types)}")
+        return 1
+    try:
+        config = acfg.save(**{args.chave: _avatar_value(types[args.chave], args.valor)})
+    except ValueError as error:
+        print(f"Valor inválido: {error}")
+        return 1
+    print(f"{args.chave} = {getattr(config, args.chave)} ({aplica}).")
+    return 0
+
+
 def cmd_config(args) -> int:
     from .config import load_dotenv
     from .configuracao import render, validate
@@ -376,6 +498,12 @@ def build_parser() -> argparse.ArgumentParser:
     docs = sub.add_parser("docs", help="gera a referência de comandos, ações, tarefas e plugins")
     docs.add_argument("arquivo", nargs="?", help="grava em um arquivo (ex.: docs/referencia.md)")
     docs.set_defaults(func=cmd_docs)
+    avatar = sub.add_parser("avatar", help="controla o avatar visual (PNGTuber)")
+    avatar.add_argument("acao", choices=["status", "ativar", "desativar", "mostrar", "ocultar",
+                                         "configuracao", "testar"])
+    avatar.add_argument("chave", nargs="?", help="opção (configuracao) ou segundos (testar)")
+    avatar.add_argument("valor", nargs="?")
+    avatar.set_defaults(func=cmd_avatar)
     config = sub.add_parser("config", help="mostra todas as configurações BETTY_* (segredos ocultos)")
     config.set_defaults(func=cmd_config)
     atualizar = sub.add_parser("atualizar", help="busca atualizações no git e aplica com confirmação")
@@ -391,7 +519,7 @@ def dispatch(argv: list[str]) -> int | None:
     if not argv:
         return None
     parser = build_parser()
-    if argv[0] not in {"doctor", "backup", "restore", "memoria", "skills", "perfil", "profile", "docs", "config",
+    if argv[0] not in {"doctor", "backup", "restore", "memoria", "skills", "perfil", "profile", "docs", "config", "avatar",
                        "atualizar", "painel", "-h", "--help"}:
         return None
     args = parser.parse_args(argv)
@@ -414,6 +542,9 @@ def entry() -> None:
     exit_code = dispatch(sys.argv[1:])
     if exit_code is not None:
         raise SystemExit(exit_code)
+    from .app_logging import quiet_third_party
+
+    quiet_third_party()  # antes de importar NeMo/Kokoro/PyTorch
     from .main import run
 
     run()

@@ -15,6 +15,9 @@ import unittest
 
 _DIR = tempfile.mkdtemp(prefix="betty-testes-")
 os.environ["BETTY_DATA_DIR"] = _DIR
+# Nenhum teste abre a janela do avatar por acidente (os testes do avatar usam
+# renderizadores falsos ou passam a configuração explicitamente).
+os.environ["BETTY_AVATAR_AUTOSTART"] = "0"
 atexit.register(shutil.rmtree, _DIR, ignore_errors=True)
 
 

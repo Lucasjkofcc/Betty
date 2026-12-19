@@ -9,6 +9,7 @@ Gerado por `uv run betty docs`. Não edite à mão: rode o comando de novo.
 | `app_index` | leve (contínua) | índice de aplicativos |
 | `attention` | leve (contínua) | reclamações por ociosidade |
 | `autonomy` | pesada (sob demanda) | pesquisas autônomas |
+| `avatar` | opcional (contínua) | avatar visual (PNGTuber) |
 | `battery_monitor` | leve (contínua) | bateria |
 | `browser` | desnecessária em segundo plano (sob demanda) | navegador da Betty |
 | `control_center` | desnecessária em segundo plano (sob demanda) | painel de controle |
@@ -143,6 +144,18 @@ O classificador devolve uma destas ações; `X|arg` recebe argumento.
 | `BETTY_AUTONOMY_MAX_PROJECTS` | padrão do código | projetos guardados |
 | `BETTY_AUTONOMY_PROJECTS_DIR` | padrão do código | pasta de projetos da autonomia |
 | `BETTY_AUTONOMY_REVIEW_DAYS` | 180 | dias até revisar um conhecimento |
+| `BETTY_AVATAR_ANIMATIONS` | 1 | respiração, flutuação e transições |
+| `BETTY_AVATAR_ASSETS` | placeholder | conjunto de imagens (nome ou caminho) |
+| `BETTY_AVATAR_AUTOSTART` | 1 | abrir o avatar com a Betty (0 = não carrega a interface) |
+| `BETTY_AVATAR_BACKEND` | auto | renderizador: auto (GTK no Linux, Tk no Windows), gtk ou tk |
+| `BETTY_AVATAR_BLINK` | 1 | piscar |
+| `BETTY_AVATAR_FPS` | 12 | quadros por segundo máximos das animações |
+| `BETTY_AVATAR_OPACITY` | 1.0 | opacidade (0.2 a 1; depende do ambiente gráfico) |
+| `BETTY_AVATAR_POSITION` | inferior-direito | canto (inferior-direito...) ou x,y |
+| `BETTY_AVATAR_QUIET` | 0 | modo silencioso do avatar (imagem parada) |
+| `BETTY_AVATAR_SCALE` | 1.0 | tamanho do avatar (0.25 a 3) |
+| `BETTY_AVATAR_START` | visivel | como o avatar aparece ao iniciar |
+| `BETTY_AVATAR_TOPMOST` | 1 | sempre sobre as outras janelas |
 | `BETTY_BROWSER_HISTORY` | completo | histórico do Firefox da Betty |
 | `BETTY_COMPLAINT_RATE` | padrão do código | frequência das reclamações (0 a 1) |
 | `BETTY_CONTEXT_DETECTION` | 1 | detectar jogo/reunião/tela bloqueada (local) |
@@ -155,6 +168,8 @@ O classificador devolve uma destas ações; `X|arg` recebe argumento.
 | `BETTY_DISCORD_TOKEN` | — | token do bot |
 | `BETTY_FIREFOX_BINARY` | — | executável do Firefox |
 | `BETTY_FIREFOX_PROFILE` | padrão do código | perfil exclusivo da Betty |
+| `BETTY_IDLE_AUTONOMY_ENABLED` | 1 | atividades autônomas quando o PC fica parado (sem mouse/teclado) |
+| `BETTY_IDLE_AUTONOMY_MINUTES` | 15 | minutos sem mouse/teclado até começar |
 | `BETTY_INPUT_DEVICE` | — | microfone (nome ou índice) |
 | `BETTY_INTERESTS_KEY` | padrão do código | chave dos interesses na memória |
 | `BETTY_KEYBOARD_LAYOUT` | br | layout do teclado |
@@ -191,6 +206,7 @@ O classificador devolve uma destas ações; `X|arg` recebe argumento.
 | `BETTY_TYPING_BLOCKED_APPS` | — | apps onde o monitor pausa (vírgulas) |
 | `BETTY_TYPING_MONITOR` | 0 | corretor de digitação (texto só na RAM) |
 | `BETTY_TYPING_SUGGESTIONS` | 0 | sugestões do Qwen ao digitar |
+| `BETTY_VERBOSE` | 0 | mostrar no terminal os logs das bibliotecas (downloads, avisos) |
 | `BETTY_VOSK_MODEL` | models/ | modelo da palavra de ativação |
 | `BETTY_WHATSAPP_BROWSER` | padrão do código | navegador do WhatsApp Web |
 | `BETTY_WHATSAPP_PROFILE` | padrão do código | perfil do WhatsApp Web |

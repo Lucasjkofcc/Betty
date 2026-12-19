@@ -557,6 +557,12 @@ A Betty classifica comandos em ações como:
   bloqueada, inatividade e pouca memória. Em jogo/reunião/tela bloqueada, nada
   espontâneo começa e avisos viram notificação; a autonomia espera em jogo,
   reunião ou com pouco recurso.
+- Atividade atual ("o que eu estou fazendo?", também no painel): jogando, em
+  reunião, em chamada (Discord/WhatsApp), assistindo vídeo (YouTube ou player
+  de vídeo, via `playerctl`), programando (VS Code, JetBrains, Zed, Neovim...
+  aberto com teclado/mouse em uso), ouvindo música (Spotify...), inativo, tela
+  bloqueada ou usando o computador. Detecta processos e o que toca via MPRIS;
+  não olha a tela. Sem `playerctl`, vídeo e música não são detectados.
 - Modo ausente ("estou saindo", `/ausente` ou 15 min sem teclado/mouse): avisos vão para o Discord.
 - Humor da personagem (normal, irritada, sentida, dramática, animada), salvo
   entre sessões e que volta ao normal em 30 min. Muda o tom do Qwen e a
@@ -616,9 +622,128 @@ A Betty classifica comandos em ações como:
   ativas/pausadas, tarefas, erros recentes, agenda, contexto, plugins,
   privacidade, troca de perfil, pausar autonomia/digitação/tarefas. Só em
   127.0.0.1, com token aleatório por execução, checagem de `Host` e ações de uma lista fechada.
+- Conversa pelo painel: a caixa "Conversa" manda mensagens para a Betty como se
+  fossem digitadas no terminal (o mesmo caminho do Discord) e mostra as
+  respostas; "falar também" faz a Betty falar a resposta. Só funciona com o
+  painel aberto pela Betty em execução ("abre o painel"), não pelo `betty painel`
+  avulso. Confirmações (desligar, instalar pacotes...) continuam exigindo a frase.
 - Autonomia: "relatório da autonomia", "o que você fez hoje", temas repetidos,
   "temas relacionados a X", "histórico da autonomia página 2" e, ao iniciar, um
   resumo do que aconteceu desde a última sessão.
+
+### 21. Área de transferência
+
+- "Copie a versão mais recente do Python pra clipboard": pesquisa, extrai só o
+  valor (números conferidos contra os resultados) e copia.
+- "Procure a versão mais recente do Firefox e cole aqui": copia e aperta
+  Ctrl+V na janela em foco. O texto vem da web, então é colado numa linha só e
+  sem caracteres de controle.
+- "Copia 'texto'", "copia isso" (a última resposta), "o que tem na área de
+  transferência", "resume/traduz/explica/corrige o que eu copiei", "limpa a
+  área de transferência". O conteúdo lido é dado, nunca comando, e não vai
+  para log nem memória.
+- Ferramentas: `wl-copy`/`wl-paste` (pacote `wl-clipboard`) no Wayland; xclip
+  ou xsel no X11; PowerShell no Windows; pbcopy no macOS; termux-clipboard no
+  Android. Para colar sozinha no Wayland ela precisa do `wtype` (wlroots) ou do
+  `ydotool`; sem eles, copia e pede o Ctrl+V. No COSMIC o `wtype` não foi testado.
+
+### 22. Pacotes e atualização do sistema
+
+- "Atualiza o sistema" e "instala o pacote vlc" (ou "instala o vlc e o gimp").
+  O gerenciador é detectado sozinho: apt, dnf, yum, pacman, zypper, apk, xbps,
+  emerge, pkg (Termux), winget (Windows) ou brew (macOS). O Flatpak entra na
+  atualização quando existe.
+- A Betty mostra o comando (no Debian/Ubuntu/Pop!_OS:
+  `sudo apt update && sudo apt upgrade -y`) e só executa com **confirmar
+  atualização** / **confirmar instalação**, em até 2 minutos. Antes de
+  instalar, confere se o pacote existe. Roda em segundo plano e avisa no fim;
+  o registro fica em `pacotes.log`, na pasta de dados.
+- Ela nunca pede a senha do sudo no terminal. A permissão vem, nesta ordem, de:
+  1. já ser root;
+  2. `sudo -n`, que funciona com uma regra NOPASSWD ou com a senha do sudo
+     ainda em cache;
+  3. `pkexec` (polkit), que abre a janela de senha do próprio sistema, uma vez
+     para todos os passos.
+
+  Sem nenhum deles, ela mostra o comando para você rodar.
+- Para ela atualizar sem perguntar senha, crie você mesmo uma regra do sudo
+  restrita ao gerenciador (`sudo visudo -f /etc/sudoers.d/betty`):
+  `seu_usuario ALL=(root) NOPASSWD: /usr/bin/apt update, /usr/bin/apt upgrade -y`.
+  Liberar `apt install *` equivale a dar root a quem controla a Betty. Prefira
+  o `pkexec` para instalar.
+
+### 23. Autonomia quando o PC fica parado
+
+- Com `BETTY_IDLE_AUTONOMY_ENABLED=true`, depois de `BETTY_IDLE_AUTONOMY_MINUTES`
+  (padrão 15) sem mexer no mouse nem digitar, a Betty pede uma atividade à
+  autonomia (pesquisa, estudo, projeto demonstrativo), uma por ausência. Quando
+  você volta, ela interrompe a atividade.
+- Pode disparar: jogando, em chamada do Discord, com o WhatsApp aberto,
+  ouvindo Spotify. Não dispara: em reunião (Zoom, Teams, Slack...), vendo
+  YouTube ou vídeo, com a autonomia pausada ou desligada por você, no limite
+  diário de atividades, com pouca memória ou no perfil que pausa a autonomia.
+- A inatividade vem do evdev (teclado e mouse; precisa do grupo `input`), do
+  "idle" do logind ou, por último, da posição do cursor (só mouse).
+
+### 24. Avatar visual (PNGTuber)
+
+- Uma personagem 2D numa janela transparente, sem bordas e sempre por cima,
+  que segue o **humor real** da Betty: normal→neutra, irritada→irritada,
+  sentida→triste, dramática→dramática, animada→feliz. Ela abre e anima a boca
+  enquanto o TTS fala e mantém a emoção (irritada falando = rosto irritado de
+  boca aberta). Também mostra "pensando" (processando um comando), "ocupada"
+  (tarefa pesada ou instalação de pacotes), "sonolenta" (muito tempo parado ou
+  madrugada), surpresa num lembrete e feliz numa tarefa concluída. Zangada e
+  furiosa não são estados do humor; aparecem só escolhidas à mão.
+- Animações: piscar, respiração, flutuação, pulinho nas trocas e reações.
+  Oculto não roda nenhum timer. Parado, só pisca e flutua, no máximo
+  `BETTY_AVATAR_FPS` (4 quadros/s no perfil econômico). Não usa GPU. Fala
+  interrompida, fila esvaziada ou erro do TTS fecham a boca na hora; no modo
+  silencioso da Betty ela não finge falar. A boca alterna em ritmo de fala; ela
+  não lê a energia do áudio.
+- **Voz/texto:** "ativa/desativa o avatar", "mostra/esconde o avatar", "muda a
+  expressão" (próxima), "muda a expressão para furiosa" (por 1 minuto),
+  "expressão automática", "coloca o avatar em modo silencioso" (imagem parada),
+  "volta a animar o avatar", "configura o avatar", "avatar maior/menor",
+  "opacidade do avatar 80", "avatar no canto superior esquerdo", "liga/desliga
+  as piscadas do avatar", "imagens do avatar <conjunto>", "qual o estado do avatar".
+- **Terminal** (não inicia voz nem TTS): `uv run betty avatar status|ativar|desativar|mostrar|ocultar`,
+  `betty avatar configuracao [opção valor]` (ex.: `scale 1.5`, `opacity 0.8`,
+  `position superior-esquerdo`, `assets meu-conjunto`) e `betty avatar testar [segundos]`
+  (abre a janela sozinha e percorre as expressões). Com a Betty rodando, a mudança vale na hora.
+- **Mouse:** arraste para mover (a posição fica salva) e use o botão direito
+  para o menu: ocultar, tamanho, opacidade, posição, imagens, animações,
+  piscar, sempre visível, modo silencioso e desativar. Cliques nas áreas
+  transparentes passam para a janela de baixo, e a janela não rouba o foco.
+- **Ocultar ≠ desativar:** ocultado, o avatar sai da tela, mas o serviço
+  continua pronto e volta sem reiniciar. Desativado, o processo do
+  renderizador é encerrado (memória e recursos gráficos liberados) e a
+  preferência fica salva. Desativado ao iniciar, a interface nem é carregada,
+  mas "ativa o avatar" funciona depois. Voz, humor e memória não são afetados.
+- **Imagens próprias:** crie `~/.local/share/Betty/avatar/sets/<nome>/` com PNGs
+  transparentes: `<expressão>.png` (boca fechada), `<expressão>_open.png` (boca
+  aberta, opcional) e `<expressão>_blink.png` (olhos fechados, opcional).
+  Expressões: idle, talking, happy, sad, irritated, angry, furious, dramatic,
+  surprised, thinking, sleepy, busy. Só `idle.png` é obrigatória. Uma expressão
+  que falta usa a neutra, e um rosto emocional sem `_open` mantém a emoção de
+  boca fechada. Imagens inválidas (sem alfa, corrompidas, acima de 4096 px)
+  são ignoradas com aviso no `betty avatar status`. Depois diga "imagens do
+  avatar <nome>". As imagens incluídas são provisórias e neutras
+  (`placeholder`), geradas pelo próprio código.
+- **Plataformas:**
+  - Linux: GTK3 do sistema (`python3-gi`, já presente no Pop!_OS/Ubuntu/Fedora)
+    via XWayland, com transparência real e bordas suaves. Testado no COSMIC.
+    No Wayland puro, uma janela comum não escolhe a posição nem fica por cima,
+    por isso o backend usa XWayland, em qualquer compositor. Sem GTK, cai para
+    o Tk: com X11 puro recorta a janela (XShape); sob Wayland fica um retângulo.
+  - Windows: Tk com cor-chave (`-transparentcolor`), sempre por cima e
+    clicável através. Não testado numa máquina Windows.
+  - Android/Termux: sem avatar (o status diz que não está disponível); o resto segue igual.
+- **Arquitetura:** `src/betty/avatar/` reúne estado, config, assets, placeholder,
+  protocolo, animacao (núcleo comum), backend_gtk, backend_tk, renderer e
+  servico. O renderizador roda num processo próprio (uma falha gráfica não
+  derruba a Betty; 3 quedas seguidas desistem) e fala um protocolo de linhas
+  JSON. Um backend Live2D futuro só precisa falar o mesmo protocolo.
 
 ## Exemplo de uso
 

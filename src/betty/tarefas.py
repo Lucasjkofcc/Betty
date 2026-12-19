@@ -689,8 +689,11 @@ def _default_notify(texto):
     try:
         from .servicos import notify_discord
 
+        from .servicos import avatar_react
+
         b = _app()
         print(f"[Betty Tarefas] {texto}")
+        avatar_react("happy" if "concluída" in texto else "sad", 3.0)
         notify_discord(f"📋 {texto}")
         b.responder(texto, personalizar=False)
     except Exception as error:

@@ -186,6 +186,7 @@ pending_files_action = None     # organizar downloads: (plano, expira)
 pending_task_plan = None        # plano de tarefa aguardando "confirmar tarefa"
 pending_learning_reset = None   # apagar aprendizado aguardando confirmação
 pending_plugin_action = None    # plugin com permissão "confirm" aguardando confirmação
+pending_package_action = None   # atualizar sistema / instalar pacotes: (plano, expira)
 session_attention_enabled = True
 session_screen_complaints_enabled = True
 # Modo silencioso: respostas por texto/notificação, sem falar nem pausar a mídia.

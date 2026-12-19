@@ -14,7 +14,7 @@ import warnings
 import logging
 
 from .media import pausar_temporario, retomar_temporario
-from .tts_state import audio_queue, is_speaking
+from .tts_state import audio_queue, is_speaking, notify_speech
 os.environ["PYTHONWARNINGS"] = "ignore"
 
 VOICE = "pf_dora"
@@ -51,6 +51,7 @@ def stop_speaking() -> int:
     process = _current_process
     if process is not None and process.poll() is None:
         process.terminate()
+    notify_speech(False)
     if sys.platform.startswith("win"):
         try:
             import sounddevice as sd
@@ -67,6 +68,13 @@ def _get_pipeline():
     if pipeline is None:
         with _pipeline_lock:
             if pipeline is None:
+                try:  # Kokoro/misaki avisam via loguru direto no terminal
+                    from loguru import logger as _loguru
+
+                    for name in ("kokoro", "misaki", "phonemizer"):
+                        _loguru.disable(name)
+                except ImportError:
+                    pass
                 from kokoro import KPipeline
 
                 pipeline = KPipeline(
@@ -150,7 +158,8 @@ def play_audio(file_path: str):
         sd.wait()
 
     else:
-        subprocess.run(["aplay", "-q", file_path], check=True)
+        # stderr descartado: o aplay escreve "underrun!!!" no terminal a cada engasgo
+        subprocess.run(["aplay", "-q", file_path], check=True, stderr=subprocess.DEVNULL)
 
 
 def play_audio_stream(audio_chunks: Iterable[np.ndarray]) -> None:
@@ -220,7 +229,8 @@ def play_audio_stream(audio_chunks: Iterable[np.ndarray]) -> None:
     stream = None
     try:
         global _current_process
-        process = subprocess.Popen(command, stdin=subprocess.PIPE)
+        # stderr descartado: "underrun!!!" do aplay não vai para o terminal principal
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
         _current_process = process
         if process.stdin is None:
             raise RuntimeError("Não foi possível abrir o fluxo de áudio do aplay.")
@@ -298,6 +308,7 @@ def audio_worker():
                     )
                     pausar_temporario()
                     is_speaking.set()
+                    notify_speech(True)
                     try:
                         play_audio(temp_path)
                     finally:
@@ -309,6 +320,7 @@ def audio_worker():
             else:
                 pausar_temporario()
                 is_speaking.set()
+                notify_speech(True)
                 try:
                     play_audio_stream(chain((first_audio,), audio_chunks))
                 finally:
@@ -321,6 +333,7 @@ def audio_worker():
 
         finally:
             is_speaking.clear()
+            notify_speech(False)  # fim, interrupção ou erro: a boca nunca fica aberta
             audio_queue.task_done()
 
 

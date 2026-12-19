@@ -167,6 +167,12 @@ FEATURES: dict[str, Feature] = {
             lower_cost="só grava contadores quando um comando termina",
         ),
         Feature(
+            "avatar", "avatar visual (PNGTuber)", OPCIONAL, True, None,
+            threads=("betty-avatar",), aliases=("avatar", "pngtuber", "personagem"),
+            lower_cost="processo próprio; oculto não anima; desativado não carrega a interface",
+            profiles={"economica": _p(True, 0.25)},  # no econômico, no máximo 4 quadros/s
+        ),
+        Feature(
             "control_center", "painel de controle", SOB_DEMANDA, False, None,
             aliases=("painel", "control center"),
             lower_cost="só roda quando aberto (servidor local, 1 thread)",

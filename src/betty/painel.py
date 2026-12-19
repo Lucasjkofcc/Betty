@@ -182,6 +182,32 @@ def _privacy(manager) -> dict:
 
 # --- ações -------------------------------------------------------------------
 
+MAX_MESSAGE = 2000
+
+
+def send_message(texto: str, *, falar: bool = False) -> list[str]:
+    """Mensagem do dono pelo painel: mesmo caminho do terminal (e do Discord).
+
+    O painel só aceita conexões do próprio PC com o token da sessão, então a
+    mensagem vale como texto digitado no terminal. Confirmações (desligar,
+    instalar pacotes...) continuam exigindo a frase de confirmação.
+    As respostas voltam para o painel; com ``falar`` a Betty também fala.
+    """
+    texto = " ".join(str(texto or "").split())[:MAX_MESSAGE]
+    if not texto:
+        raise ValueError("mensagem vazia")
+    b = _main_module()
+    if b is None or not hasattr(b, "executar_comando_remoto"):
+        raise ValueError("a Betty não está rodando (painel avulso); inicie com 'uv run betty'")
+    respostas = b.executar_comando_remoto(texto)
+    if falar and respostas:
+        try:
+            b.speak(" ".join(respostas))
+        except Exception:
+            pass
+    return respostas or ["(sem resposta)"]
+
+
 def perform(action: str, data: dict) -> str:
     from . import features
 
@@ -276,9 +302,18 @@ class _Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if not self._host_ok() or not self.headers.get("X-Betty-Token") or not self._token_ok({}):
             return self._json(HTTPStatus.FORBIDDEN, {"erro": "proibido"})
-        if url.path != "/api/acao":
+        if url.path not in ("/api/acao", "/api/mensagem"):
             return self._json(HTTPStatus.NOT_FOUND, {"erro": "não encontrado"})
         length = min(int(self.headers.get("Content-Length") or 0), 10_000)
+        if url.path == "/api/mensagem":
+            try:
+                data = json.loads(self.rfile.read(length) or b"{}")
+                respostas = send_message(str(data.get("texto", "")), falar=bool(data.get("falar")))
+            except (ValueError, TypeError) as error:
+                return self._json(HTTPStatus.BAD_REQUEST, {"erro": str(error)})
+            except Exception as error:  # um comando quebrado não derruba o painel
+                return self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"erro": type(error).__name__})
+            return self._json(HTTPStatus.OK, {"ok": True, "respostas": respostas})
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
             result = perform(str(data.get("acao", "")), data)

@@ -41,6 +41,23 @@ _THANKS = re.compile(r"\b(?:obrigad[oa]|valeu|brigad[oa]|muito bem|boa betty|te 
 _INSULT = re.compile(r"\b(?:burra|idiota|inutil|lixo|imbecil|estupida|cala a boca)\b")
 
 
+_listeners: list = []
+
+
+def add_mood_listener(callback) -> None:
+    """Chamado com o novo estado sempre que o humor muda (ex.: o avatar)."""
+    if callback not in _listeners:
+        _listeners.append(callback)
+
+
+def _notify(estado: str) -> None:
+    for callback in list(_listeners):
+        try:
+            callback(estado)
+        except Exception:
+            pass
+
+
 def _path() -> Path:
     from .platform import betty_data_dir
 
@@ -80,18 +97,26 @@ class Mood:
     def state(self) -> str:
         with self._lock:
             self._load()
-            if self._state["estado"] != "normal" and self.clock() - self._state["desde"] > DECAY_SECONDS:
+            decayed = (self._state["estado"] != "normal"
+                       and self.clock() - self._state["desde"] > DECAY_SECONDS)
+            if decayed:
                 self._state = {"estado": "normal", "desde": self.clock(), "motivo": "passou"}
                 self._save()
-            return self._state["estado"]
+            estado = self._state["estado"]
+        if decayed:
+            _notify(estado)
+        return estado
 
     def set(self, estado: str, motivo: str = "") -> None:
         if estado not in STATES:
             raise ValueError(f"humor inválido: {estado}")
         with self._lock:
             self._load()
+            changed = self._state.get("estado") != estado
             self._state = {"estado": estado, "desde": self.clock(), "motivo": motivo[:80]}
             self._save()
+        if changed:
+            _notify(estado)
 
     def observe_user(self, normalized: str) -> str:
         """Ajusta o humor pela mensagem do usuário (já normalizada)."""
