@@ -70,3 +70,27 @@ class SttPauseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AudioUnavailableTests(unittest.TestCase):
+    def test_stt_imports_without_audio_server(self):
+        import importlib
+        import sys
+
+        original_stt = sys.modules.pop("betty.skills.stt", None)
+        original_sd = sys.modules.get("sounddevice")
+        # None em sys.modules faz o import falhar, como sem PortAudio/servidor.
+        sys.modules["sounddevice"] = None
+        try:
+            with patch("builtins.print"):
+                fresh = importlib.import_module("betty.skills.stt")
+            with self.assertRaises(fresh.sd.PortAudioError):
+                fresh.sd.InputStream(samplerate=16000)
+        finally:
+            sys.modules.pop("betty.skills.stt", None)
+            if original_stt is not None:
+                sys.modules["betty.skills.stt"] = original_stt
+            if original_sd is not None:
+                sys.modules["sounddevice"] = original_sd
+            else:
+                sys.modules.pop("sounddevice", None)

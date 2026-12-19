@@ -63,7 +63,12 @@ O relatório completo está em `docs/auditoria-consumo.md`.
 | Os 4 módulos com erro + integração, com áudio e câmera simulados | 32 testes OK (1 pulado: OpenCV simulado) |
 | `test_facial_check` com OpenCV real (`opencv-python-headless`) | 6 testes OK |
 
-Os 4 erros são de ambiente e já existiam: 3 por falta da PortAudio (`test_main_confirmation`, `test_main_shutdown`, `test_stt_pause`) e 1 por falta do OpenCV (`test_facial_check`). O CI do GitHub deve ter o mesmo problema.
+Os 4 erros eram de ambiente e já existiam: 3 por falta da PortAudio (`test_main_confirmation`, `test_main_shutdown`, `test_stt_pause`) e 1 por falta do OpenCV (`test_facial_check`).
+
+### Correção do CI
+- O workflow instala `libportaudio2` e os extras leves que os testes importam (OpenCV headless, SciPy, pandas, bibliotecas do clima).
+- O runner não tem servidor de áudio, e `import sounddevice` falhava mesmo com a PortAudio instalada. Agora o `stt.py` usa um substituto que lança `PortAudioError` ao ser usado. Assim a Betty também abre sem áudio, com o microfone desativado.
+- Resultado local: 259 testes OK em três cenários (sem PortAudio, com PortAudio e sem servidor de áudio como no CI, e com áudio real).
 
 ## Privacidade do monitor de digitação: limites conhecidos
 - A quarentena é uma heurística, não uma garantia: frases-senha de palavras comuns passam por ela.
@@ -77,6 +82,5 @@ Os 4 erros são de ambiente e já existiam: 3 por falta da PortAudio (`test_main
   - descarregar os modelos de voz quando ociosos;
   - limites de threads do PyTorch/OpenBLAS;
   - desativar de vez a detecção facial ou os comentários da tela.
-- Bug antigo: `skills/stt.py:311` usa `time` sem importar (só no caminho sem `stop_event`).
 - O `_processar_comando` ainda não usa o registro de skills.
 - `memory.json` e `.cache.sqlite` continuam versionados no repositório (já era assim). O `memory.json` contém dados pessoais.

@@ -5,11 +5,44 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 
 import numpy as np
-import sounddevice as sd
 from scipy.io import wavfile
 from scipy.signal import resample_poly
+
+
+class _AudioUnavailable:
+    """Substituto do ``sounddevice`` quando o áudio não pode ser iniciado.
+
+    Sem servidor de áudio (PulseAudio/PipeWire ainda não subiu, sessão sem som,
+    CI) ou sem a biblioteca PortAudio, ``import sounddevice`` já lança erro e
+    derrubava a importação do ``main``. Com este substituto a Betty abre
+    normalmente; cada uso do microfone lança ``PortAudioError``, que os
+    chamadores já tratam como microfone indisponível.
+    """
+
+    class PortAudioError(Exception):
+        pass
+
+    def __init__(self, error):
+        self.error = error
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+        def unavailable(*_args, **_kwargs):
+            raise self.PortAudioError(f"Áudio indisponível: {self.error}")
+
+        return unavailable
+
+
+try:
+    import sounddevice as sd
+except Exception as _audio_error:  # OSError sem PortAudio; PortAudioError sem servidor
+    print(f"[Betty STT] Áudio indisponível, microfone desativado: {_audio_error}")
+    sd = _AudioUnavailable(_audio_error)
 
 
 SAMPLE_RATE = 16_000
