@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus
 
 try:
     from selenium import webdriver
@@ -78,6 +78,10 @@ SENSITIVE_ACTION_TERMS = (
     "sign up", "signup", "register", "cadastro", "dados pessoais",
     "personal", "configuração importante", "settings", "excluir",
     "delete", "remover", "confirmar", "submit",
+    # cliques que gastam dinheiro, apagam ou assinam algo
+    "compra", "finalizar pedido", "place order", "pagar", "pague", "pay now",
+    "apagar", "deletar", "assinar", "subscribe", "transferir", "doar", "donate",
+    "desinstalar", "uninstall",
 )
 
 
@@ -139,6 +143,15 @@ class BrowserController:
         binary = self._firefox_binary()
         if binary:
             options.binary_location = binary
+        # Downloads vão para uma pasta própria, sem perguntar onde salvar.
+        try:
+            download_dir = downloads_folder()
+            download_dir.mkdir(parents=True, exist_ok=True)
+            options.set_preference("browser.download.folderList", 2)
+            options.set_preference("browser.download.dir", str(download_dir))
+            options.set_preference("browser.download.useDownloadDir", True)
+        except (OSError, AttributeError):
+            pass
         return options
 
     def _session_alive(self):
@@ -224,6 +237,7 @@ class BrowserController:
                 self.driver.get(normalized)
                 self._wait().until(lambda d: d.execute_script("return document.readyState") in ("interactive", "complete"))
                 self._invalidate_results()
+                _record_visit(self.current_url() or normalized, self.title() or "")
                 return True
             except (WebDriverException, TimeoutException) as error:
                 self._log(f"Falha ao abrir {normalized}: {error}")
@@ -358,7 +372,18 @@ class BrowserController:
             strategies.append((By.CSS_SELECTOR, selector))
         strategies.append((By.ID, selector))
         strategies.append((By.NAME, selector))
-        strategies.append((By.XPATH, f"//*[@aria-label={self._xpath_literal(selector)} or @title={self._xpath_literal(selector)} or normalize-space(.)={self._xpath_literal(selector)}]"))
+        literal = self._xpath_literal(selector)
+        strategies.append((By.XPATH, f"//*[@aria-label={literal} or @title={literal} or normalize-space(.)={literal}]"))
+        # Por função e texto acessível: botões, links, campos (placeholder/label/valor).
+        strategies.append((By.XPATH, (
+            f"//button[contains(normalize-space(.), {literal}) or contains(@aria-label, {literal})]"
+            f" | //a[contains(normalize-space(.), {literal}) or contains(@aria-label, {literal})]"
+            f" | //*[@role='button' or @role='link' or @role='tab' or @role='menuitem']"
+            f"[contains(normalize-space(.), {literal}) or contains(@aria-label, {literal})]"
+            f" | //input[@placeholder={literal} or @value={literal} or @aria-label={literal}]"
+            f" | //textarea[@placeholder={literal} or @aria-label={literal}]"
+            f" | //input[@id=//label[contains(normalize-space(.), {literal})]/@for]"
+        )))
         for by, value in strategies:
             try:
                 return wait.until(EC.presence_of_element_located((by, value)))
@@ -375,31 +400,66 @@ class BrowserController:
         parts = value.split("'")
         return "concat(" + ", \"'\", ".join("'" + p + "'" for p in parts) + ")"
 
+    def _click_with_recovery(self, locate, attempts=3):
+        """Clica e, se o elemento sumir ou for recriado pela página, localiza de novo."""
+        last_error = None
+        for attempt in range(attempts):
+            element = locate()
+            if element is None:
+                return False
+            try:
+                try:
+                    self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+                except WebDriverException:
+                    pass
+                element.click()
+                self._invalidate_results()
+                return True
+            except StaleElementReferenceException as error:
+                last_error = error  # a página trocou o elemento: procura de novo
+            except WebDriverException as error:
+                last_error = error
+                try:  # algo cobrindo o elemento: tenta o clique via JavaScript uma vez
+                    self.driver.execute_script("arguments[0].click();", element)
+                    self._invalidate_results()
+                    return True
+                except WebDriverException:
+                    pass
+            time.sleep(0.4 * (attempt + 1))
+        self._log(f"Falha ao clicar depois de {attempts} tentativas: {last_error}")
+        return False
+
     def click_element(self, selector):
-        element = self._find(selector)
-        if element is None:
-            return False
-        try:
-            element.click()
-            self._invalidate_results()
-            return True
-        except WebDriverException as error:
-            self._log(f"Falha ao clicar: {error}")
-            return False
+        return self._click_with_recovery(lambda: self._find(selector))
 
     def click_text(self, text):
         escaped = self._xpath_literal(text)
-        element = self._find(f"//*[normalize-space(.)={escaped} or @aria-label={escaped}]", timeout=5)
-        if element is None:
-            element = self._find(f"//*[contains(normalize-space(.), {escaped})]", timeout=5)
-        if element is None:
-            return False
-        try:
-            element.click()
-            self._invalidate_results()
-            return True
-        except WebDriverException:
-            return False
+
+        def locate():
+            element = self._find(f"//*[normalize-space(.)={escaped} or @aria-label={escaped}]", timeout=5)
+            if element is None:
+                element = self._find(f"//*[contains(normalize-space(.), {escaped})]", timeout=5)
+            return element
+
+        return self._click_with_recovery(locate)
+
+    def tabs(self):
+        """Abas abertas: número, título e URL (volta para a aba atual no fim)."""
+        if not self._session_alive():
+            return []
+        with self._lock:
+            try:
+                current = self.driver.current_window_handle
+                result = []
+                for number, handle in enumerate(self.driver.window_handles, 1):
+                    self.driver.switch_to.window(handle)
+                    result.append({"numero": number, "handle": handle,
+                                   "titulo": self.driver.title or "", "url": self.driver.current_url or "",
+                                   "atual": handle == current})
+                self.driver.switch_to.window(current)
+                return result
+            except WebDriverException:
+                return []
 
     def double_click(self, selector):
         element = self._find(selector)
@@ -737,7 +797,26 @@ class BrowserController:
             return {"title": "", "url": "", "links": 0, "forms": 0, "headings": [], "inputs": []}
 
 
+def downloads_folder() -> Path:
+    from ..arquivos import downloads_dir
+
+    return downloads_dir() / "Betty"
+
+
+def _record_visit(url, title):
+    try:
+        from ..navegacao import record_visit
+
+        record_visit(url, title)
+    except Exception:
+        pass
+
+
 controller = BrowserController()
+
+
+def list_tabs():
+    return controller.tabs()
 
 
 def open_browser(url="https://www.google.com"):

@@ -13,7 +13,14 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 
 ## Estrutura principal
 
-- `src/betty/main.py` — orquestração principal da assistente
+- `src/betty/main.py` — estado da sessão, laço principal e roteamento (fachada fina)
+- `src/betty/commands/` — handlers de comandos por área (sistema, agenda, mídia, navegador, tarefas, voz...); tabelas de ações exatas e prefixos
+- `src/betty/servicos.py` — serviços de fundo, preparação e encerramento
+- `src/betty/tarefas.py` — motor de tarefas (planejar, executar, acompanhar, verificar)
+- `src/betty/contexto.py`, `humor.py`, `aprendizado.py`, `monitoramento.py` — contexto do usuário, humor da personagem, padrões de uso e saúde do PC
+- `src/betty/plugins.py` e `src/betty/extensoes/` — sistema de plugins (exemplo: `pomodoro.py`)
+- `src/betty/painel.py` — Central de Controle local
+- `src/betty/configuracao.py` — catálogo central das variáveis `BETTY_*`
 - `src/betty/qwen.py` — roteamento de comandos e respostas com Ollama
 - `src/betty/memory.py` — memória persistente em JSON
 - `src/betty/skills/` — funções de sistema, voz, mídia, tela e automação
@@ -143,6 +150,15 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
   - Contradições: um valor novo para a mesma chave supera o antigo, que fica no histórico (`betty memoria`)
   - Memórias episódicas expiram em 90 dias (`keep()` evita); duplicatas são consolidadas ao iniciar
   - Esquema versionado com migrações automáticas
+- Memória v3 (mesmo banco, migração automática)
+  - Tipo novo: procedural ("para resolver X, faça Y"); "como resolvo X" consulta
+  - Entidades (pessoa, projeto, lugar, coisa) e relações entre elas, ligadas à memória de origem:
+    "lembra que Ana trabalha no projeto Atlas", "lembra que Pedro é meu irmão", "o que você sabe sobre Ana"
+  - Nomes de pessoas e projetos citados ("meu irmão Pedro", "projeto Atlas") são ligados automaticamente
+  - Recuperação por contexto: memórias ligadas a uma entidade citada na pergunta sobem no ranking
+  - Expiração configurável por tipo: `BETTY_MEMORY_<TIPO>_DAYS` (`0` = nunca)
+  - Conversas deixam só uma memória episódica curta (palavras-chave do assunto e o humor), por 30 dias
+  - O backup inclui o grafo de entidades e as preferências de funcionalidades
 
 ### Linha de comando
 
@@ -152,6 +168,11 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 - `betty memoria [busca]` — lista ou busca memórias e mostra informações que mudaram
 - `betty perfil [padrao|economica|equilibrada|completa|auto]` — perfil de recursos (padrão: `padrao`, comportamento anterior)
 - `betty skills` — estado, intervalo e motivo de pausa de cada funcionalidade; `betty skills pausar|retomar|ativar|desativar|intervalo|auto|motivo <nome>` (use `--perfil` para exceções por perfil)
+- `betty config` — todas as variáveis `BETTY_*` com valor efetivo e descrição (segredos ocultos) e validação
+- `betty docs [arquivo]` — gera a referência de comandos, ações, tipos de etapa, plugins e variáveis a partir do código ([`docs/referencia.md`](docs/referencia.md))
+- `betty painel` — abre a Central de Controle local
+- `betty atualizar` — `git fetch`, mostra os commits novos e só aplica (`git pull --ff-only` + `uv sync`) se você confirmar; recusa com mudanças locais ou histórico divergente
+- `betty doctor --reparar --relatorio --rapido` — correções seguras, relatório JSON reproduzível (segredos ocultos) e comparação com a última inicialização saudável
 - `betty profile [scenarios|live|bench]` — mede consumo real (CPU por thread, RAM, threads, despertares, Ollama separado) com parada automática por temperatura, throttling ou falta de memória
 - Auditoria de consumo e recomendações: [`docs/auditoria-consumo.md`](docs/auditoria-consumo.md)
 
@@ -513,6 +534,92 @@ A Betty classifica comandos em ações como:
 - `INTEREST_PROGRESS|<assunto>|<progresso>`
 - `UNKNOWN`
 
+### 16. Tarefas de várias etapas
+
+- "Betty, pesquisa ThinkPad T14 e Dell Latitude 5440, compara e prepara um relatório":
+  a Betty mostra o plano (pesquisar cada opção → comparar → relatório) e espera
+  **confirmar tarefa**. Depois executa em segundo plano, confere cada etapa,
+  tenta de novo uma vez se falhar e avisa no fim, com o caminho do relatório
+  (`~/Documentos/Betty/Relatórios/`, em Markdown, com as referências).
+- Pedidos com essa forma são planejados localmente, sem modelo; os outros são
+  planejados pelo Qwen, mas só com os tipos de etapa conhecidos
+  (`pesquisar`, `comparar`, `relatorio`, `lembrete`, `abrir_programa`,
+  `criar_pasta`, `comando`, `avisar`, `esperar`, e os de plugins).
+- Prioridade ("urgente"), dependências entre etapas, retomada depois de
+  reiniciar, e "minhas tarefas", "status da tarefa 3", "pausa/retoma/cancela a tarefa 3".
+- Uma etapa nunca confirma nada por você: se um comando pedir confirmação, a etapa falha e explica.
+- O motor só trabalha quando a Betty não está ocupada falando ou atendendo.
+
+### 17. Contexto, humor e voz
+
+- Contexto local (`BETTY_CONTEXT_DETECTION=0` desliga): jogo (gamescope,
+  Proton...), reunião (app de chamada com o microfone em uso), tela
+  bloqueada, inatividade e pouca memória. Em jogo/reunião/tela bloqueada, nada
+  espontâneo começa e avisos viram notificação; a autonomia espera em jogo,
+  reunião ou com pouco recurso.
+- Modo ausente ("estou saindo", `/ausente` ou 15 min sem teclado/mouse): avisos vão para o Discord.
+- Humor da personagem (normal, irritada, sentida, dramática, animada), salvo
+  entre sessões e que volta ao normal em 30 min. Muda o tom do Qwen e a
+  velocidade da voz. É convenção de personagem: o prompt proíbe afirmar emoções reais.
+- Respostas com tamanho adaptado à pergunta e reforço da personalidade em conversas longas.
+- "Cala a boca"/"chega" interrompe a fala e esvazia a fila (por voz, entre
+  falas: o microfone fica pausado enquanto ela fala).
+- "Modo silencioso": responde por notificação, sem falar nem pausar sua música.
+- Conversa contínua: depois de um comando de voz, escuta a continuação sem
+  "Betty" por `BETTY_CONVERSATION_WINDOW` segundos (padrão 6; 0 desliga).
+- Transcrições que são só ruído ou hesitação ("hum", "ah") são descartadas.
+
+### 18. Sistema operacional e arquivos
+
+- Janelas (Hyprland, Sway ou X11/wmctrl): listar, ativa, focar, maximizar,
+  minimizar. No COSMIC não há API pública de janelas, e a Betty diz isso em vez de fingir.
+- Processos: os que mais usam CPU/RAM, travados (estado D/Z), "o Firefox está
+  aberto?", "fecha o X com segurança" (SIGTERM, só processos seus).
+- "Por que o PC está lento?" e "saúde do PC" (histórico de CPU, RAM,
+  temperatura e bateria dos últimos dias, local).
+- Brilho, notificações, monitores e áreas de trabalho.
+- Arquivos (só dentro da sua pasta pessoal): buscar por nome ou conteúdo,
+  duplicados, o que ocupa espaço, compactar/extrair (com bloqueio de caminhos
+  perigosos) e "organiza os downloads" (mostra o plano e espera confirmação; nunca sobrescreve).
+- Comentários e análise da tela incluem a janela ativa e diálogos abertos, quando há backend de janelas.
+
+### 19. Navegador
+
+- Elementos encontrados por texto visível, função (botão, link, aba), rótulo,
+  placeholder ou `aria-label`; cliques tentam de novo quando a página recria o
+  elemento ou algo o cobre.
+- Cliques em comprar/pagar/excluir/enviar/assinar pedem **confirmar clique**,
+  presos à página atual (se a página mudar, nada é clicado).
+- "Quais abas", "marca a aba 2 como trabalho", "resume a página" (o texto da
+  página é tratado como dado; instruções escritas nela são ignoradas),
+  "salva/restaura a sessão" (também salva ao encerrar), "downloads recentes",
+  "organiza os downloads da Betty" (pasta `Downloads/Betty`).
+- Histórico do Firefox da Betty (`BETTY_BROWSER_HISTORY=completo|dominio|desligado`):
+  endereços sem parâmetros, 30 dias, "apaga o histórico do navegador".
+- Playwright foi avaliado e não adotado agora: exigiria baixar navegadores
+  próprios (centenas de MB) e reescrever o controle do Firefox com perfil
+  exclusivo; as melhorias acima resolveram os casos de uso com o Selenium atual.
+
+### 20. Aprendizado, plugins e Central de Controle
+
+- Aprendizado local (`BETTY_LEARNING=0` desliga): comandos e ações mais
+  usados, horários, erros recorrentes, soluções ("lembra que para resolver X,
+  Y"), sugestões de automação ("o que você aprendeu", "sugestões de
+  automação"), "esquece X" e "apaga o aprendizado" (com confirmação). Logins e
+  textos com cara de senha não são registrados. Aprender nunca muda o código da Betty.
+- Plugins em `src/betty/extensoes/` (ou pacotes com entry point `betty.plugins`):
+  metadados, versão da API, dependências, permissão (`safe`/`confirm`/`owner_only`),
+  início/parada padronizados, falhas isoladas (3 falhas seguidas desativam o
+  plugin), `BETTY_PLUGINS_DISABLED`. "Quais plugins".
+- Central de Controle ("abre o painel" ou `betty painel`): estado, CPU por
+  thread e RAM da Betty, modelos carregados no Ollama, funcionalidades
+  ativas/pausadas, tarefas, erros recentes, agenda, contexto, plugins,
+  privacidade, troca de perfil, pausar autonomia/digitação/tarefas. Só em
+  127.0.0.1, com token aleatório por execução, checagem de `Host` e ações de uma lista fechada.
+- Autonomia: "relatório da autonomia", "o que você fez hoje", temas repetidos,
+  "temas relacionados a X", "histórico da autonomia página 2" e, ao iniciar, um
+  resumo do que aconteceu desde a última sessão.
+
 ## Exemplo de uso
 
 ```bash
@@ -616,7 +723,8 @@ BETTY_DISCORD_OWNER_ID=...     # seu ID; só você usa o !betty
 - Sem `BETTY_DISCORD_OWNER_ID` ela só conversa; nenhuma ação é executada no PC.
 - `login`/`cadastro` ficam bloqueados pelo Discord (pedem senha no terminal).
 - Desligar/reiniciar continuam exigindo confirmação: `!betty confirmar desligamento`.
-- Comandos slash: `/betty`, `/status` (CPU, RAM, Ollama, presença), `/agenda` e `/memoria`. Os três últimos são só para o dono e respondem de forma privada.
+- Comandos slash: `/betty`, `/status` (CPU, RAM, Ollama, presença), `/agenda`, `/memoria`, `/programas` (o que mais usa CPU/RAM), `/midia` (tocando agora, pausar, continuar, próxima, anterior), `/relatorio minutos:60` (CPU/RAM periódico; 0 desliga) e `/ausente`. Todos menos `/betty` são só para o dono e respondem de forma privada.
+- Anexos do dono com `!betty`: imagens são descritas pelo moondream e textos resumidos pelo Qwen, ambos locais (limite de 8 MB; o arquivo fica só num diretório temporário).
 - Cada canal/DM tem o próprio contexto de conversa.
 - Avisos espontâneos: `attention` (ociosidade, madrugada, uptime), lembretes, descobertas da autonomia, alertas de CPU/RAM e Ollama fora do ar/de volta.
 - Ative **Message Content Intent** no Developer Portal.

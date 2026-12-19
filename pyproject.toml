@@ -43,7 +43,10 @@ android = [
 ]
 
 [project.scripts]
-betty = "betty.main:run"
+betty = "betty.cli:entry"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+betty = ["*.html", "*.txt"]

@@ -23,6 +23,42 @@ logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 warnings.filterwarnings("ignore")
 pipeline = None
 _pipeline_lock = threading.Lock()
+# Interrupção da fala ("Betty, cala a boca" por texto/Discord, ou stop_speaking()).
+_interrupt = threading.Event()
+_current_process = None
+
+
+def _voice_speed() -> float:
+    try:
+        from ..humor import get_mood
+
+        return get_mood().voice_speed()
+    except Exception:
+        return 1.0
+
+
+def stop_speaking() -> int:
+    """Interrompe a fala atual e descarta as falas na fila. Retorna quantas saíram."""
+    _interrupt.set()
+    drained = 0
+    while True:
+        try:
+            audio_queue.get_nowait()
+        except queue.Empty:
+            break
+        audio_queue.task_done()
+        drained += 1
+    process = _current_process
+    if process is not None and process.poll() is None:
+        process.terminate()
+    if sys.platform.startswith("win"):
+        try:
+            import sounddevice as sd
+
+            sd.stop()
+        except Exception:
+            pass
+    return drained
 
 
 def _get_pipeline():
@@ -75,7 +111,9 @@ def generate_audio_chunks(text: str) -> Iterator[np.ndarray]:
         "…": 0.80,
     }
 
-    for graphemes, _, audio in _get_pipeline()(text, voice=VOICE, speed=1):
+    for graphemes, _, audio in _get_pipeline()(text, voice=VOICE, speed=_voice_speed()):
+        if _interrupt.is_set():
+            return
         if hasattr(audio, "cpu"):
             audio = audio.cpu().numpy()
 
@@ -181,7 +219,9 @@ def play_audio_stream(audio_chunks: Iterable[np.ndarray]) -> None:
     process = None
     stream = None
     try:
+        global _current_process
         process = subprocess.Popen(command, stdin=subprocess.PIPE)
+        _current_process = process
         if process.stdin is None:
             raise RuntimeError("Não foi possível abrir o fluxo de áudio do aplay.")
         stream = process.stdin
@@ -215,7 +255,7 @@ def play_audio_stream(audio_chunks: Iterable[np.ndarray]) -> None:
         producer_stop.set()
         producer.join(timeout=1)
 
-    if return_code:
+    if return_code and not _interrupt.is_set():
         raise subprocess.CalledProcessError(return_code, command)
 
 
@@ -228,6 +268,7 @@ def audio_worker():
                 return
 
             text, output_path = item
+            _interrupt.clear()
 
             chunks = split_sentences(text)
             if not chunks:
@@ -275,7 +316,8 @@ def audio_worker():
                     is_speaking.clear()
 
         except Exception as e:
-            print(f"Error in audio worker: {e}")
+            if not _interrupt.is_set():  # interrupção pedida não é erro
+                print(f"Error in audio worker: {e}")
 
         finally:
             is_speaking.clear()

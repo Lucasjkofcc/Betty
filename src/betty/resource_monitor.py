@@ -2,7 +2,6 @@ import os
 import threading
 import time
 from typing import Callable
-from pathlib import Path
 
 from .platform import betty_data_dir
 

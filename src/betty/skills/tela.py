@@ -75,3 +75,24 @@ def analyze_screen():
             pass
         if os.path.exists(path):
             os.remove(path)
+
+
+def analyze_image(path, pergunta=""):
+    """Descreve uma imagem local com o moondream (usado por anexos do Discord)."""
+    pedido = "Describe objectively what is in this image. Do not invent details."
+    if pergunta:
+        pedido += f" The user asks (answer only if visible): {pergunta[:300]}"
+    try:
+        result = ollama.chat(
+            model="moondream:latest",
+            messages=[{"role": "user", "content": pedido, "images": [str(path)]}],
+        )
+        return result.message.content.strip()
+    finally:
+        try:
+            subprocess.run(
+                ["ollama", "stop", "moondream:latest"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass

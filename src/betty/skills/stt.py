@@ -249,6 +249,7 @@ def _capture_command(
     wake_frame,
     stop_event=None,
     should_pause=None,
+    start_timeout=None,
 ):
     frames = [wake_frame]
     frame_duration = WAKE_WORD_BLOCK_SIZE / SAMPLE_RATE
@@ -257,7 +258,7 @@ def _capture_command(
     quiet_frames = 0
     speech_detected = False
 
-    for _ in range(round(COMMAND_START_TIMEOUT / frame_duration)):
+    for _ in range(round((start_timeout or COMMAND_START_TIMEOUT) / frame_duration)):
         try:
             recording, overflowed = stream.read(WAKE_WORD_BLOCK_SIZE)
         except sd.PortAudioError as error:
@@ -313,6 +314,52 @@ def _capture_command(
         return None
 
     return np.concatenate(frames)
+
+
+_FILLERS = {"ah", "ahn", "hm", "hmm", "hum", "humm", "eh", "e", "uh", "ã", "aham", "ue", "an", "mm"}
+
+
+def is_noise(text: str) -> bool:
+    """Transcrição que é só ruído/hesitação ("hum", "ah", uma letra solta)."""
+    words = re.sub(r"[^\w\s]", " ", (text or "").casefold()).split()
+    if not words or len("".join(words)) < 3:
+        return True
+    return all(word in _FILLERS for word in words)
+
+
+def listen_followup(window=6.0, stop_event=None, should_pause=None):
+    """Escuta uma continuação da conversa SEM palavra de ativação.
+
+    Só espera fala por ``window`` segundos; silêncio ou ruído devolvem "".
+    """
+    if window <= 0:
+        return ""
+    try:
+        with _microphone_lock:
+            with sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=WAKE_WORD_BLOCK_SIZE,
+                device=_get_input_device(),
+            ) as stream:
+                audio = _capture_command(
+                    stream,
+                    np.zeros(0, dtype=np.int16),
+                    stop_event=stop_event,
+                    should_pause=should_pause,
+                    start_timeout=window,
+                )
+    except sd.PortAudioError as error:
+        raise MicrophoneError(f"Não foi possível acessar o microfone: {error}") from error
+    if audio is None or not len(audio):
+        return ""
+    try:
+        text = _remove_wake_word(transcribe_audio(audio, sample_rate=SAMPLE_RATE))
+    except TranscriptionError as error:
+        print(f"[Betty] {error}")
+        return ""
+    return "" if is_noise(text) else text
 
 
 def _remove_wake_word(text):
@@ -416,6 +463,9 @@ def listen_for_command(stop_event=None, should_pause=None):
     text = _remove_wake_word(text)
     if not text:
         print("[Betty] Não consegui transcrever o comando após a ativação.")
+    elif is_noise(text):
+        print("[Betty] Ignorei o que parecia ruído, não um comando.")
+        return ""
     return text
 
 

@@ -1,10 +1,11 @@
+import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from betty import main
+from betty import aprendizado, main, memory_store, monitoramento, tarefas
 from betty.skills import autonomy
 
 
@@ -54,6 +55,13 @@ class MainShutdownTests(unittest.TestCase):
         monitor = FakeResourceMonitor()
         with (
             tempfile.TemporaryDirectory() as temp_dir,
+            # run() abre bancos na pasta de dados: nunca a pasta real do usuário.
+            patch.dict(os.environ, {"BETTY_DATA_DIR": temp_dir}),
+            # e os bancos abertos não vazam para os testes seguintes
+            patch.object(memory_store, "_store", None),
+            patch.object(aprendizado, "_learner", None),
+            patch.object(tarefas, "_engine", None),
+            patch.object(monitoramento, "_history", None),
             patch.object(autonomy.memory, "MEMORY_FILE", Path(temp_dir) / "memory.json"),
             patch.object(main, "_autonomy_manager", None),
             patch.object(main, "is_android", return_value=False),

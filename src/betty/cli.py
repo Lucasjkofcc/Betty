@@ -23,10 +23,17 @@ def _legacy_files() -> dict[str, Path]:
     return {"memory.json": Path(MEMORY_FILE), "agenda.json": Path(AGENDA_FILE)}
 
 
-def cmd_doctor(_args) -> int:
+def cmd_doctor(args) -> int:
+    from .diagnostics import snapshot
     from .health import FAIL, run_all
 
+    if getattr(args, "reparar", False):
+        for linha in snapshot.repair():
+            print(f" • {linha}")
+        print()
     checks = run_all()
+    if getattr(args, "completo", True):
+        checks += snapshot.check_module_integrity()
     width = max(len(check.name) for check in checks)
     for check in checks:
         print(f" {_SYMBOLS.get(check.status, '?')} {check.name.ljust(width)}  {check.detail}")
@@ -35,6 +42,11 @@ def cmd_doctor(_args) -> int:
     failures = sum(1 for check in checks if check.status == FAIL)
     warnings = sum(1 for check in checks if check.status == "aviso")
     print(f"\n{len(checks)} verificações: {failures} falha(s), {warnings} aviso(s).")
+    print("\nComparado com a última inicialização saudável:")
+    for linha in snapshot.compare_with_last_healthy(checks):
+        print(f" • {linha}")
+    if getattr(args, "relatorio", False):
+        print(f"\nRelatório reproduzível: {snapshot.write_report(checks)}")
     return 1 if failures else 0
 
 
@@ -57,6 +69,14 @@ def create_backup(destination: Path, *, store=None) -> Path:
             json.dumps(store.export_records(), ensure_ascii=False, indent=1),
         )
         included.append("memories.json")
+        if hasattr(store, "export_graph"):
+            archive.writestr("memory_graph.json",
+                             json.dumps(store.export_graph(), ensure_ascii=False, indent=1))
+            included.append("memory_graph.json")
+        preferences = _preferences_file()
+        if preferences.is_file():
+            archive.write(preferences, "features.json")
+            included.append("features.json")
         archive.writestr(
             "manifest.json",
             json.dumps(
@@ -88,7 +108,21 @@ def restore_backup(source: Path, *, store=None) -> list[str]:
         if "memories.json" in names:
             store.import_records(json.loads(archive.read("memories.json")))
             restored.append("memories.json")
+        if "memory_graph.json" in names and hasattr(store, "import_graph"):
+            store.import_graph(json.loads(archive.read("memory_graph.json")))
+            restored.append("memory_graph.json")
+        if "features.json" in names:
+            data = archive.read("features.json")
+            json.loads(data)
+            _preferences_file().write_bytes(data)
+            restored.append("features.json")
     return restored
+
+
+def _preferences_file() -> Path:
+    from .platform import betty_data_dir
+
+    return betty_data_dir() / "features.json"
 
 
 def cmd_backup(args) -> int:
@@ -255,10 +289,61 @@ def cmd_profile(args) -> int:
     return 0
 
 
+def cmd_docs(args) -> int:
+    from .docs_gen import generate, write
+
+    if args.arquivo:
+        print(f"Documentação gerada em {write(args.arquivo)}")
+    else:
+        print(generate())
+    return 0
+
+
+def cmd_config(args) -> int:
+    from .config import load_dotenv
+    from .configuracao import render, validate
+
+    load_dotenv()
+    print(render())
+    problems = validate()
+    for problem in problems:
+        print(f" ! {problem}")
+    return 1 if problems else 0
+
+
+def cmd_atualizar(args) -> int:
+    from .atualizador import run_interactive
+
+    return run_interactive()
+
+
+def cmd_painel(args) -> int:
+    import time as _time
+
+    from .painel import open_panel
+
+    url = open_panel(browser=not args.sem_navegador)
+    if not url:
+        print("Não consegui iniciar a Central de Controle.")
+        return 1
+    print(f"Central de Controle em {url} (só neste computador). Ctrl+C encerra.", flush=True)
+    print("Com a Betty fechada, o painel mostra só o que dá para ler do disco.")
+    try:
+        while True:
+            _time.sleep(3600)
+    except KeyboardInterrupt:
+        return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="betty", description="Assistente Betty")
     sub = parser.add_subparsers(dest="comando")
-    sub.add_parser("doctor", help="verifica dependências e configuração").set_defaults(func=cmd_doctor)
+    doctor = sub.add_parser("doctor", help="verifica dependências, configuração, serviços e tarefas")
+    doctor.add_argument("--reparar", action="store_true", help="aplica correções seguras antes")
+    doctor.add_argument("--relatorio", action="store_true", help="grava um relatório JSON reproduzível")
+    doctor.add_argument("--rapido", dest="completo", action="store_false",
+                        help="pula a importação de todos os módulos")
+    doctor.set_defaults(func=cmd_doctor)
     backup = sub.add_parser("backup", help="exporta memória, agenda e memórias estruturadas")
     backup.add_argument("destino", nargs="?", default=".")
     backup.set_defaults(func=cmd_backup)
@@ -288,6 +373,16 @@ def build_parser() -> argparse.ArgumentParser:
     profile.add_argument("--pid", type=int, default=None)
     profile.add_argument("--perfis", action="store_true", help="inclui os cenários por perfil")
     profile.set_defaults(func=cmd_profile)
+    docs = sub.add_parser("docs", help="gera a referência de comandos, ações, tarefas e plugins")
+    docs.add_argument("arquivo", nargs="?", help="grava em um arquivo (ex.: docs/referencia.md)")
+    docs.set_defaults(func=cmd_docs)
+    config = sub.add_parser("config", help="mostra todas as configurações BETTY_* (segredos ocultos)")
+    config.set_defaults(func=cmd_config)
+    atualizar = sub.add_parser("atualizar", help="busca atualizações no git e aplica com confirmação")
+    atualizar.set_defaults(func=cmd_atualizar)
+    painel = sub.add_parser("painel", help="abre a Central de Controle local")
+    painel.add_argument("--sem-navegador", action="store_true", help="só mostra o endereço")
+    painel.set_defaults(func=cmd_painel)
     return parser
 
 
@@ -296,7 +391,8 @@ def dispatch(argv: list[str]) -> int | None:
     if not argv:
         return None
     parser = build_parser()
-    if argv[0] not in {"doctor", "backup", "restore", "memoria", "skills", "perfil", "profile", "-h", "--help"}:
+    if argv[0] not in {"doctor", "backup", "restore", "memoria", "skills", "perfil", "profile", "docs", "config",
+                       "atualizar", "painel", "-h", "--help"}:
         return None
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
@@ -307,3 +403,17 @@ def dispatch(argv: list[str]) -> int | None:
 
 if __name__ == "__main__":
     sys.exit(dispatch(sys.argv[1:]) or 0)
+
+
+def entry() -> None:
+    """Ponto de entrada do comando `betty`.
+
+    Subcomandos rodam sem importar o ``main`` (que carrega voz, TTS e skills);
+    sem subcomando, inicia a assistente.
+    """
+    exit_code = dispatch(sys.argv[1:])
+    if exit_code is not None:
+        raise SystemExit(exit_code)
+    from .main import run
+
+    run()

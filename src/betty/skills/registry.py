@@ -151,6 +151,24 @@ def safe_wrapper(name: str, **options):
     return decorator
 
 
+SERVICES: dict[str, dict] = {}
+_services_lock = threading.Lock()
+
+
+def service_states() -> dict[str, dict]:
+    """Estado de cada serviço supervisionado (para o doctor e o painel)."""
+    with _services_lock:
+        result = {}
+        for name, info in SERVICES.items():
+            thread = info.get("thread")
+            state = info["state"]
+            alive = getattr(thread, "is_alive", None)
+            if state in ("rodando", "reiniciando") and callable(alive) and not alive():
+                state = "morto"
+            result[name] = {k: v for k, v in info.items() if k != "thread"} | {"state": state}
+        return result
+
+
 def safe_thread(
     target: Callable[..., Any],
     *,
@@ -165,36 +183,49 @@ def safe_thread(
 ) -> threading.Thread:
     """Inicia ``target`` numa thread daemon reiniciada se lançar exceção."""
     kwargs = kwargs or {}
+    info = {"state": "rodando", "failures": 0, "started": time.time(), "last_error": ""}
 
     def supervisor():
         failures = 0
         backoff = initial_backoff
-        while stop_event is None or not stop_event.is_set():
-            started = time.monotonic()
-            try:
-                target(*args, **kwargs)
-                return  # terminou normalmente
-            except Exception as error:
-                failures += 1
-                _log(
-                    "thread_crashed",
-                    level=logging.ERROR,
-                    thread=name,
-                    failures=failures,
-                    error=type(error).__name__,
-                    detail=str(error)[:300],
-                    traceback=traceback.format_exc(limit=6),
-                )
-                print(f"[Betty] Serviço '{name}' falhou ({type(error).__name__}: {error}).")
-                if time.monotonic() - started > max_backoff:
-                    failures, backoff = 1, initial_backoff  # ficou estável por um tempo
-                if failures > max_restarts:
-                    print(f"[Betty] Serviço '{name}' desativado após {max_restarts} reinícios.")
-                    return
-                print(f"[Betty] Reiniciando '{name}' em {backoff:.0f}s.")
-                sleep(backoff)
-                backoff = min(backoff * 2, max_backoff)
+        try:
+            while stop_event is None or not stop_event.is_set():
+                started = time.monotonic()
+                try:
+                    info["state"] = "rodando"
+                    target(*args, **kwargs)
+                    return  # terminou normalmente
+                except Exception as error:
+                    failures += 1
+                    info["failures"] += 1
+                    info["last_error"] = f"{type(error).__name__}: {error}"[:200]
+                    _log(
+                        "thread_crashed",
+                        level=logging.ERROR,
+                        thread=name,
+                        failures=failures,
+                        error=type(error).__name__,
+                        detail=str(error)[:300],
+                        traceback=traceback.format_exc(limit=6),
+                    )
+                    print(f"[Betty] Serviço '{name}' falhou ({type(error).__name__}: {error}).")
+                    if time.monotonic() - started > max_backoff:
+                        failures, backoff = 1, initial_backoff  # ficou estável por um tempo
+                    if failures > max_restarts:
+                        print(f"[Betty] Serviço '{name}' desativado após {max_restarts} reinícios.")
+                        info["state"] = "desativado"
+                        return
+                    print(f"[Betty] Reiniciando '{name}' em {backoff:.0f}s.")
+                    info["state"] = "reiniciando"
+                    sleep(backoff)
+                    backoff = min(backoff * 2, max_backoff)
+        finally:
+            if info["state"] != "desativado":
+                info["state"] = "encerrado"
 
     thread = threading.Thread(target=supervisor, name=f"betty-{name}", daemon=True)
+    info["thread"] = thread
+    with _services_lock:
+        SERVICES[name] = info
     thread.start()
     return thread

@@ -859,12 +859,23 @@ def conversar(texto, history=""):
         sections.append(
             "O que você lembra sobre o usuário (use só se for relevante):\n" + lembrancas
         )
+    system_prompt = CONVERSATION_PROMPT
+    max_tokens = 256
+    try:
+        from .commands import normalize
+        from .humor import get_mood, persona_reminder, response_budget
+
+        max_tokens, estilo = response_budget(normalize(texto))
+        extras = [estilo, get_mood().prompt_hint(), persona_reminder(len(context.splitlines()))]
+        system_prompt = CONVERSATION_PROMPT + "\n\n" + "\n".join(e for e in extras if e)
+    except Exception:
+        pass
     sections.append(f"Mensagem atual:\n{texto}")
     response = _call_qwen(
-        CONVERSATION_PROMPT,
+        system_prompt,
         "\n\n".join(sections),
         temperature=0.65,
-        max_tokens=256,
+        max_tokens=max_tokens,
     )
     if not _numeric_values_are_grounded(response, f"{context}\n{texto}"):
         return finalizar_resposta(
@@ -980,12 +991,24 @@ def summarize_search(query, results):
     return finalizar_resposta(restored)
 
 
-def comentar_tela(descricao):
+def _screen_context():
+    try:
+        from .sistema_operacional import screen_context
+
+        return screen_context()
+    except Exception:
+        return ""
+
+
+def comentar_tela(descricao, janelas=None):
+    janelas = _screen_context() if janelas is None else janelas
     prompt_source = (
         "Comente em português brasileiro o conteúdo descrito, com naturalidade "
         "e sem inventar elementos que não estejam na descrição. Seja breve.\n\n"
         f"Descrição observada:\n{descricao[:3000]}"
     )
+    if janelas:
+        prompt_source += f"\n\nContexto das janelas (do sistema):\n{janelas[:500]}"
     prompt, values = _protect_numeric_values(prompt_source)
     response = _call_qwen(
         f"{CONVERSATION_PROMPT}\n\nBaseie o comentário apenas na descrição. "

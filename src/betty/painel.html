@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Betty — Control Center</title>
+<style>
+  :root { --bg:#101114; --card:#1a1c21; --line:#2a2d34; --text:#e7e7ea; --muted:#9a9ca3;
+          --ok:#4ade80; --warn:#facc15; --bad:#f87171; --accent:#a78bfa; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f5f5f7; --card:#fff; --line:#e3e3e8; --text:#1c1c1f; --muted:#6b6b73; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:16px 24px; border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font-size:18px; }
+  header .meta { color:var(--muted); }
+  main { display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:16px; padding:16px 24px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  h2 { margin:0 0 10px; font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); }
+  table { width:100%; border-collapse:collapse; }
+  td { padding:4px 0; border-bottom:1px solid var(--line); vertical-align:top; }
+  td:last-child { text-align:right; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; background:var(--line); }
+  .ativa,.ok,.concluída { color:var(--ok); } .pausada,.pendente,.executando { color:var(--warn); }
+  .desativada,.falhou,.cancelada { color:var(--bad); }
+  button, select { background:var(--line); color:var(--text); border:1px solid var(--line);
+                   border-radius:6px; padding:3px 9px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  .big { font-size:26px; font-weight:600; }
+  .muted { color:var(--muted); }
+  #msg { margin-left:auto; color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Betty · Control Center</h1>
+  <span class="meta" id="meta"></span>
+  <span id="msg"></span>
+</header>
+<main>
+  <section><h2>Estado</h2><div id="estado"></div></section>
+  <section><h2>Recursos</h2><div id="recursos"></div></section>
+  <section><h2>Modelos carregados</h2><div id="modelos"></div></section>
+  <section><h2>Tarefas</h2><div id="tarefas"></div></section>
+  <section><h2>Skills</h2><div id="skills"></div></section>
+  <section><h2>Agenda</h2><div id="agenda"></div></section>
+  <section><h2>Privacidade</h2><div id="privacidade"></div></section>
+  <section><h2>Plugins</h2><div id="plugins"></div></section>
+  <section><h2>Erros recentes</h2><div id="erros"></div></section>
+</main>
+<script>
+const token = new URLSearchParams(location.search).get("token");
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const $ = id => document.getElementById(id);
+const rows = list => "<table>" + list.map(r => "<tr>" + r.map(c => "<td>" + c + "</td>").join("") + "</tr>").join("") + "</table>";
+
+async function acao(acao, extra = {}) {
+  const r = await fetch("/api/acao", {method: "POST", headers: {"Content-Type": "application/json", "X-Betty-Token": token},
+                                      body: JSON.stringify({acao, ...extra})});
+  const data = await r.json();
+  $("msg").textContent = data.ok ? "✔ " + data.resultado : "✖ " + data.erro;
+  carregar();
+}
+
+function render(s) {
+  const b = s.betty;
+  $("meta").textContent = `desde ${b.rodando_desde} · contexto: ${s.contexto}`;
+  const perfis = ["padrao","economica","equilibrada","completa","auto"].map(p =>
+    `<option ${p === b.perfil ? "selected" : ""}>${p}</option>`).join("");
+  const aut = s.autonomia || {};
+  $("estado").innerHTML = rows([
+    ["Assistente", b.assistente_ativa ? (b.ocupada ? "ocupada" : "livre") : "<span class=muted>painel avulso</span>"],
+    ["Perfil", `<select onchange="acao('perfil',{perfil:this.value})">${perfis}</select>`],
+    ["Autonomia", `${aut.paused ? "pausada" : (aut.enabled ? "ativa" : "—")} ` +
+      `<button onclick="acao('pausar_autonomia')">pausar</button> <button onclick="acao('retomar_autonomia')">retomar</button>`],
+  ]);
+  const r = s.recursos;
+  $("recursos").innerHTML = `<div class=big>${r.ram_betty_mb ?? "?"} MiB</div><div class=muted>RAM da Betty · sistema ${r.ram_sistema ?? "?"}% · ${r.temperatura ?? "?"}°C</div>` +
+    rows(r.cpu_por_thread.slice(0, 8).map(t => [esc(t.thread), t.cpu_s + " s de CPU"]));
+  $("modelos").innerHTML = s.modelos.length ? rows(s.modelos.map(m => [esc(m.nome), m.ram_mb + " MiB"])) : "<span class=muted>nenhum (ou Ollama fora do ar)</span>";
+  $("tarefas").innerHTML = s.tarefas.length ? rows(s.tarefas.map(t => [
+    `${t.id}. ${esc(t.titulo)}<div class=muted>${esc(t.erro)}</div>`,
+    `<span class="pill ${esc(t.estado)}">${esc(t.estado)} ${t.progresso}</span> ` +
+    (["pendente","executando"].includes(t.estado) ? `<button onclick="acao('pausar_tarefa',{id:${t.id}})">⏸</button>` : "") +
+    (t.estado === "pausada" ? `<button onclick="acao('retomar_tarefa',{id:${t.id}})">▶</button>` : "") +
+    (["pendente","executando","pausada"].includes(t.estado) ? `<button onclick="acao('cancelar_tarefa',{id:${t.id}})">✖</button>` : "")
+  ])) : "<span class=muted>nenhuma tarefa</span>";
+  $("skills").innerHTML = rows(s.skills.map(k => [esc(k.label),
+    `<span class="pill ${esc(k.state)}">${esc(k.state)}</span> ` +
+    (k.state === "pausada" ? `<button onclick="acao('retomar_skill',{nome:'${esc(k.nome)}'})">▶</button>`
+                           : `<button onclick="acao('pausar_skill',{nome:'${esc(k.nome)}'})">⏸</button>`)]));
+  $("agenda").innerHTML = s.agenda.length ? rows(s.agenda.map(a => [esc(a.titulo), esc(String(a.quando).replace("T", " "))])) : "<span class=muted>sem lembretes pendentes</span>";
+  const p = s.privacidade;
+  $("privacidade").innerHTML = rows([
+    ["Monitor de digitação", `${esc(p.monitor_digitacao)} <button onclick="acao('pausar_digitacao')">pausar</button> <button onclick="acao('retomar_digitacao')">retomar</button>`],
+    ["Aprendizado de uso", `${esc(p.aprendizado)} <button onclick="acao('pausar_skill',{nome:'learning'})">pausar</button> <button onclick="acao('retomar_skill',{nome:'learning'})">retomar</button>`],
+    ["Detecção de contexto", p.deteccao_contexto ? "ligada (BETTY_CONTEXT_DETECTION=0 desliga)" : "desligada"],
+  ]);
+  $("plugins").innerHTML = s.plugins.length ? rows(s.plugins.map(x => [esc(x), ""])) : "<span class=muted>nenhum</span>";
+  $("erros").innerHTML = s.erros.length ? rows(s.erros.map(e => [`${esc(e.evento)}<div class=muted>${esc(e.detalhes)}</div>`, esc(e.quando.slice(5, 16))])) : "<span class=muted>sem erros registrados</span>";
+}
+
+async function carregar() {
+  try {
+    const r = await fetch("/api/estado", {headers: {"X-Betty-Token": token}});
+    render(await r.json());
+  } catch (e) { $("msg").textContent = "Betty não responde"; }
+}
+carregar();
+setInterval(carregar, 5000);
+</script>
+</body>
+</html>

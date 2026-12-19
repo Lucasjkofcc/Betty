@@ -4,7 +4,13 @@ Tipos de memória:
 - ``episodic``: acontecimentos ("lembrete X disparou", "descobri Y");
 - ``semantic``: conhecimentos e fatos ("nome: Ana");
 - ``preference``: preferências ("editor favorito: VS Code");
-- ``project``: projetos em andamento.
+- ``project``: projetos em andamento;
+- ``procedural``: como fazer algo ("para resolver X, faça Y").
+
+v3: entidades (pessoas, projetos, lugares, coisas) e relações entre elas
+("Ana — trabalha em — projeto Betty"), ligadas às memórias de onde vieram;
+expiração configurável por tipo (``BETTY_MEMORY_<TIPO>_DAYS``, por exemplo
+``BETTY_MEMORY_EPISODIC_DAYS=30``; ``0`` = nunca expira).
 
 Recursos: recuperação por relevância (palavras + recência + confiança),
 detecção de contradições por chave (a versão antiga fica "superada", não é
@@ -23,8 +29,9 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-KINDS = ("episodic", "semantic", "preference", "project")
-SCHEMA_VERSION = 2
+KINDS = ("episodic", "semantic", "preference", "project", "procedural")
+ENTITY_TYPES = ("pessoa", "projeto", "lugar", "coisa")
+SCHEMA_VERSION = 3
 DEFAULT_EPISODIC_TTL = 90 * 24 * 3600
 
 _STOPWORDS = frozenset(
@@ -93,7 +100,53 @@ _MIGRATIONS: dict[int, str] = {
         ALTER TABLE memories ADD COLUMN deleted_at REAL;
         CREATE INDEX IF NOT EXISTS memories_active ON memories(deleted_at, superseded_by);
     """,
+    3: """
+        CREATE TABLE IF NOT EXISTS entities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            normalized TEXT NOT NULL UNIQUE,
+            type TEXT NOT NULL DEFAULT 'coisa',
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memory_entities (
+            memory_id INTEGER NOT NULL,
+            entity_id INTEGER NOT NULL,
+            PRIMARY KEY (memory_id, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS relations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_id INTEGER NOT NULL,
+            relation TEXT NOT NULL,
+            target_id INTEGER NOT NULL,
+            memory_id INTEGER,
+            created_at REAL NOT NULL,
+            UNIQUE (source_id, relation, target_id)
+        );
+    """,
 }
+
+
+def ttl_for(kind: str, environ=None) -> float | None:
+    """Expiração do tipo em segundos (None = nunca), configurável por variável."""
+    import os
+
+    environ = os.environ if environ is None else environ
+    raw = environ.get(f"BETTY_MEMORY_{kind.upper()}_DAYS", "").strip()
+    if raw:
+        try:
+            days = float(raw)
+        except ValueError:
+            days = None
+        else:
+            return days * 86400 if days > 0 else None
+    return DEFAULT_EPISODIC_TTL if kind == "episodic" else None
+
+
+_PERSON_HINT = re.compile(
+    r"\b(?i:meu|minha)\s+(?i:amig[oa]|irm[aã]o?|m[aã]e|pai|chefe|namorad[oa]|espos[oa]|"
+    r"colega|prim[oa]|ti[oa]|filh[oa])\s+(?:se chama\s+|é\s+)?([A-ZÁÉÍÓÚÂÊÔÃÕÇ][\wÀ-ÿ]+)"
+)
+_PROJECT_HINT = re.compile(r"\bprojeto\s+([A-ZÁÉÍÓÚÂÊÔÃÕÇ0-9][\w\-À-ÿ]*)")
 
 
 class MemoryStore:
@@ -142,8 +195,8 @@ class MemoryStore:
         content = content.strip()
         if not content:
             raise ValueError("memória vazia")
-        if ttl is None and kind == "episodic":
-            ttl = DEFAULT_EPISODIC_TTL
+        if ttl is None:
+            ttl = ttl_for(kind)
         now = self.clock()
         expires = now + ttl if ttl else None
         with self._lock, self._db:
@@ -162,6 +215,7 @@ class MemoryStore:
                 (kind, key, content, source, float(confidence), now, now, expires),
             )
             record = self.get(cursor.lastrowid)
+            self._auto_link(record)
             conflict = None
             if previous is not None:
                 self._db.execute(
@@ -242,10 +296,11 @@ class MemoryStore:
         if not terms:
             return []
         now = self.clock()
+        linked = self._memories_for_entities(terms)
         scored = []
         for record in self.active(kinds):
             words = _terms(f"{record.key or ''} {record.content}")
-            overlap = len(terms & words)
+            overlap = len(terms & words) + (1 if record.id in linked else 0)
             if not overlap:
                 continue
             age_days = max(0.0, (now - record.updated_at) / 86400)
@@ -324,6 +379,112 @@ class MemoryStore:
             self.forget(record.id)
             removed += 1
         return removed
+
+    # -- entidades e relações (v3) ---------------------------------------
+    def entity(self, name: str, type_: str = "coisa") -> int:
+        name = name.strip()
+        if not name:
+            raise ValueError("entidade sem nome")
+        if type_ not in ENTITY_TYPES:
+            type_ = "coisa"
+        normalized = _normalize(name)
+        with self._lock, self._db:
+            row = self._db.execute("SELECT id, type FROM entities WHERE normalized=?",
+                                   (normalized,)).fetchone()
+            if row:
+                if row["type"] == "coisa" and type_ != "coisa":
+                    self._db.execute("UPDATE entities SET type=? WHERE id=?", (type_, row["id"]))
+                return row["id"]
+            return self._db.execute(
+                "INSERT INTO entities(name, normalized, type, created_at) VALUES (?,?,?,?)",
+                (name, normalized, type_, self.clock()),
+            ).lastrowid
+
+    def link(self, memory_id: int, name: str, type_: str = "coisa") -> int:
+        entity_id = self.entity(name, type_)
+        with self._lock, self._db:
+            self._db.execute("INSERT OR IGNORE INTO memory_entities VALUES (?, ?)",
+                             (memory_id, entity_id))
+        return entity_id
+
+    def relate(self, source: str, relation: str, target: str, *, source_type: str = "coisa",
+               target_type: str = "coisa", memory_id: int | None = None) -> int:
+        a, b = self.entity(source, source_type), self.entity(target, target_type)
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO relations(source_id, relation, target_id, memory_id, created_at)"
+                " VALUES (?,?,?,?,?)", (a, relation.strip()[:60], b, memory_id, self.clock()),
+            )
+            return self._db.execute(
+                "SELECT id FROM relations WHERE source_id=? AND relation=? AND target_id=?",
+                (a, relation.strip()[:60], b),
+            ).fetchone()[0]
+
+    def _auto_link(self, record: MemoryRecord) -> None:
+        for match in _PERSON_HINT.finditer(record.content):
+            self.link(record.id, match.group(1), "pessoa")
+        for match in _PROJECT_HINT.finditer(record.content):
+            self.link(record.id, match.group(1), "projeto")
+        if record.kind == "project" and record.key:
+            self.link(record.id, record.key, "projeto")
+
+    def _memories_for_entities(self, terms: set[str]) -> set[int]:
+        """Memórias ligadas a entidades cujo nome aparece na consulta."""
+        if not terms:
+            return set()
+        with self._lock:
+            rows = self._db.execute("SELECT id, normalized FROM entities").fetchall()
+            ids = [row["id"] for row in rows if _terms(row["normalized"]) & terms]
+            if not ids:
+                return set()
+            return {r[0] for r in self._db.execute(
+                f"SELECT memory_id FROM memory_entities WHERE entity_id IN ({','.join('?' * len(ids))})",
+                ids)}
+
+    def entities(self, type_: str | None = None) -> list[dict]:
+        query, params = "SELECT * FROM entities", ()
+        if type_:
+            query, params = query + " WHERE type=?", (type_,)
+        with self._lock:
+            return [dict(row) for row in self._db.execute(query + " ORDER BY name", params)]
+
+    def related(self, name: str) -> dict:
+        """Memórias e relações de uma entidade (pessoa, projeto...)."""
+        normalized = _normalize(name.strip())
+        with self._lock:
+            row = self._db.execute("SELECT * FROM entities WHERE normalized=?", (normalized,)).fetchone()
+            if row is None:
+                return {"entidade": None, "memorias": [], "relacoes": []}
+            memory_ids = [r[0] for r in self._db.execute(
+                "SELECT memory_id FROM memory_entities WHERE entity_id=?", (row["id"],))]
+            relations = self._db.execute(
+                "SELECT s.name AS origem, r.relation AS relacao, t.name AS destino FROM relations r "
+                "JOIN entities s ON s.id = r.source_id JOIN entities t ON t.id = r.target_id "
+                "WHERE r.source_id=? OR r.target_id=?", (row["id"], row["id"]),
+            ).fetchall()
+        active_ids = {record.id for record in self.active()}
+        return {
+            "entidade": dict(row),
+            "memorias": [self.get(mid) for mid in memory_ids if mid in active_ids],
+            "relacoes": [dict(r) for r in relations],
+        }
+
+    def export_graph(self) -> dict:
+        with self._lock:
+            return {table: [dict(r) for r in self._db.execute(f"SELECT * FROM {table}")]
+                    for table in ("entities", "memory_entities", "relations")}
+
+    def import_graph(self, graph: dict) -> None:
+        with self._lock, self._db:
+            for table in ("entities", "memory_entities", "relations"):
+                rows = graph.get(table) or []
+                self._db.execute(f"DELETE FROM {table}")
+                for row in rows:
+                    columns = list(row)
+                    self._db.execute(
+                        f"INSERT INTO {table}({','.join(columns)}) VALUES ({','.join('?' * len(columns))})",
+                        tuple(row[c] for c in columns),
+                    )
 
     # -- migração do memory.json e backup ---------------------------------
     def _meta(self, name: str) -> str | None:

@@ -178,6 +178,12 @@ def run_all() -> list[Check]:
         check_discord(),
         check_supabase(),
     ]
+    try:
+        from .diagnostics.snapshot import check_config, check_services, check_tasks
+
+        checks += [check_config(), check_services(), check_tasks()]
+    except Exception as error:  # o doctor nunca pode quebrar
+        checks.append(Check("Autodiagnóstico", WARN, f"indisponível: {error}"))
     return checks
 
 

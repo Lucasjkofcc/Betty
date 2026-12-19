@@ -186,14 +186,16 @@ class BackupTests(unittest.TestCase):
             store = MemoryStore(tmp / "m.db")
             store.remember("preference", "editor favorito: VS Code", key="editor")
             files = {"memory.json": mem_file, "agenda.json": agenda_file}
-            with patch.object(cli, "_legacy_files", return_value=files):
+            with patch.object(cli, "_legacy_files", return_value=files), \
+                    patch.dict("os.environ", {"BETTY_DATA_DIR": str(tmp / "dados")}):
                 archive = cli.create_backup(tmp / "backups", store=store)
                 with zipfile.ZipFile(archive) as z:
                     self.assertIn("manifest.json", z.namelist())
                 mem_file.write_text(json.dumps({"nome": "Outro"}), encoding="utf-8")
                 store.remember("semantic", "algo novo")
                 restored = cli.restore_backup(archive, store=store)
-            self.assertEqual(set(restored), {"memory.json", "agenda.json", "memories.json"})
+            self.assertEqual(set(restored),
+                             {"memory.json", "agenda.json", "memories.json", "memory_graph.json"})
             self.assertEqual(json.loads(mem_file.read_text())["nome"], "Ana")
             self.assertEqual([r.content for r in store.active()], ["editor favorito: VS Code"])
             store.close()

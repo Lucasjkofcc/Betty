@@ -116,6 +116,8 @@ _EXPORTS = {
     "monitor_attention": ("attention", "monitor_attention"),
     "register_interaction": ("attention", "register_interaction"),
     "monitor_mouse_activity": ("mouse_activity", "monitor_mouse_activity"),
+    "stop_speaking": ("tts", "stop_speaking"),
+    "listen_followup": ("stt", "listen_followup"),
     "mouse_active_within": ("mouse_activity", "mouse_active_within"),
     "initialize_application_index": ("application_index", "initialize_application_index"),
     "stop_application_index": ("application_index", "stop_application_index"),

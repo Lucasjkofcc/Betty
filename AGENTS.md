@@ -26,7 +26,7 @@ A Betty é uma assistente virtual local, em Python, voltada para o Linux (COSMIC
 
 - Python **3.14** (`.python-version`), gerenciado com **uv**. Não use `pip` diretamente.
 - `uv sync` instala só o núcleo (Discord, httpx, Selenium...). O extra `desktop` (`uv sync --extra desktop`) traz NeMo, Kokoro, OpenCV e outros, e é **pesado** (vários GB). Não instale sem necessidade.
-- Rodar: `uv run betty`. Subcomandos sem iniciar a assistente: `uv run betty doctor | backup | restore | memoria | skills | perfil | profile`.
+- Rodar: `uv run betty`. Subcomandos sem iniciar a assistente (não importam o `main`): `uv run betty doctor | backup | restore | memoria | skills | perfil | profile | config | docs | painel | atualizar`.
 - Configuração por variáveis de ambiente (`.env`, veja `exemplo_.env`). Nunca leia, imprima ou faça commit do `.env` real.
 - Dados do usuário ficam fora do repositório, em `betty_data_dir()` (`~/.local/share/Betty` no Linux; `BETTY_DATA_DIR` sobrescreve). Em testes e experimentos, aponte `BETTY_DATA_DIR` para um diretório temporário.
 
@@ -45,14 +45,32 @@ uv run --locked \
 - Um módulo isolado: `uv run ... python -m unittest tests.test_typing_monitor -v`.
 - O CI (`.github/workflows/tests.yml`) roda no Ubuntu **sem servidor de áudio, câmera, Ollama ou GPU**. Os testes não podem depender de hardware, rede, Ollama, Discord ou Supabase reais. Use `unittest.mock`.
 - Se você adicionar uma dependência importada pelos testes, adicione-a também no workflow.
-- Os testes nunca tocam os dados reais do usuário (`memory.json`, agenda, banco de memória). A memória v2 só abre o banco quando `get_store()` é chamado.
+- Os testes nunca tocam os dados reais do usuário (`memory.json`, agenda, banco de memória, logs). `tests/test_0_isolamento.py` é importado primeiro pelo `discover` e aponta `BETTY_DATA_DIR` para um diretório temporário; ao rodar um módulo isolado, defina `BETTY_DATA_DIR` você mesmo. Os bancos (memória, tarefas, aprendizado, histórico de saúde, navegação) só abrem quando o singleton é pedido.
 - Antes de concluir: rode a suíte inteira e um `uvx pyflakes src/betty` nos arquivos alterados. Informe o resultado real; se algo falhar ou for pulado, diga.
 
 ## Estrutura
 
 ```
 src/betty/
-  main.py            laço principal, roteamento de comandos (_processar_comando), serviços de fundo
+  main.py            estado da sessão + laço principal + _processar_comando (fachada: commands/ e
+                     servicos.py leem estado e funções daqui em tempo de chamada, para os testes
+                     poderem usar patch.object(main, ...))
+  commands/          handlers por área. ACTIONS (ação exata) e PREFIXES ("X|arg") com assinatura
+                     (b, acao, comando, contexto); handle_text(b, comando, normalizado) -> bool
+                     para frases reconhecidas antes do roteador; confirmacoes.py para pendências
+  servicos.py        serviços de fundo, preparação, encerramento
+  tarefas.py         motor de tarefas (SQLite): etapas, dependências, prioridade, verificação,
+                     retomada; planejamento local (heuristic_plan) ou pelo Qwen
+  contexto.py        jogo/reunião/tela bloqueada/inatividade/modo ausente (local)
+  humor.py           humor da personagem, tamanho adaptativo das respostas
+  aprendizado.py     padrões de uso, soluções, sugestões (nunca altera código)
+  monitoramento.py   histórico de saúde do PC
+  sistema_operacional.py, arquivos.py   processos, janelas, brilho, notificações; arquivos só na home
+  navegacao.py       histórico com privacidade, sessões, abas, resumo de página
+  plugins.py, extensoes/   plugins (API_VERSION, permissões, isolamento de falhas)
+  painel.py/.html    Central de Controle (127.0.0.1 + token)
+  configuracao.py    catálogo de todas as BETTY_* (um teste exige que toda variável nova esteja lá)
+  docs_gen.py, atualizador.py, relatorio_autonomia.py
   qwen.py            classificação de comandos e conversa via Ollama local
   cli.py             subcomandos (doctor, backup, memoria, skills, perfil, profile)
   features.py        gerenciador de funcionalidades e perfis de recursos
@@ -76,6 +94,8 @@ supabase/            migrações SQL da sincronização
 
 - **Dependências opcionais são importadas de forma preguiçosa ou protegida.** O núcleo precisa importar sem o extra `desktop`, no Android e sem servidor de áudio. Veja `skills/stt.py` (`_AudioUnavailable`) e o carregamento preguiçoso em `skills/__init__.py`. Uma nova skill exportada entra em `_EXPORTS`, não em import no topo.
 - **Não adicione dependências com extensão em C sem necessidade.** Exemplo: o leitor evdev é Python puro de propósito. Qualquer dependência nova vai no `pyproject.toml` com `uv add` (no grupo certo) e atualiza o `uv.lock`.
+- **Comandos novos** vão para o módulo certo em `commands/` (ação do roteador em `ACTIONS`/`PREFIXES`, frase fixa em `handle_text`), não para o `main.py`. Ações sensíveis registram uma pendência `b.pending_*` e só executam com a frase de confirmação (veja `commands/confirmacoes.py`); declare a pendência no `main.py`.
+- **Variáveis de ambiente novas** entram no catálogo de `configuracao.py`.
 - **Serviços de fundo** iniciam com `safe_thread(...)` de `skills/registry.py` (reinício com backoff, threads nomeadas `betty-<nome>`), nunca com `threading.Thread` solto no `main`.
 - **Funcionalidades contínuas ou pesadas** consultam `features.should_run("<nome>")` e `features.interval(...)`, e tarefas pesadas usam `with features.heavy_task("<nome>") as ok:`. O perfil `padrao` precisa manter o comportamento anterior. Não desligue funcionalidades por padrão sem autorização do dono do projeto.
 - **Erros** de uma skill não derrubam o laço principal: capture e registre com `log_event(...)`. Use exceções específicas quando possível.

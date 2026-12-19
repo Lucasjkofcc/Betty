@@ -151,6 +151,26 @@ FEATURES: dict[str, Feature] = {
             aliases=("navegador", "firefox"), heavy=True,
             lower_cost="já é sob demanda; fechar quando a tarefa termina",
         ),
+        Feature(
+            "tasks", "motor de tarefas", LEVE, True, 5,
+            threads=("betty-tasks",), aliases=("tarefas", "tarefa", "planejador"),
+            lower_cost="ocioso só consulta o SQLite a cada 5 s; etapas pesadas usam o modelo",
+        ),
+        Feature(
+            "health_history", "histórico de saúde do PC", LEVE, True, 60,
+            threads=("betty-health-history",), aliases=("historico de saude", "saude"),
+            profiles={"economica": _p(True, 300)},
+        ),
+        Feature(
+            "learning", "aprendizado de uso", LEVE, False, None,
+            aliases=("aprendizado", "aprender"),
+            lower_cost="só grava contadores quando um comando termina",
+        ),
+        Feature(
+            "control_center", "painel de controle", SOB_DEMANDA, False, None,
+            aliases=("painel", "control center"),
+            lower_cost="só roda quando aberto (servidor local, 1 thread)",
+        ),
     )
 }
 

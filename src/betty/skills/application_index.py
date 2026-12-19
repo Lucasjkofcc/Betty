@@ -3,7 +3,6 @@ import difflib
 import hashlib
 import json
 import locale
-import locale
 import os
 import platform as system_platform
 import plistlib
