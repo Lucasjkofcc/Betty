@@ -17,6 +17,8 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 - `src/betty/qwen.py` — roteamento de comandos e respostas com Ollama
 - `src/betty/memory.py` — memória persistente em JSON
 - `src/betty/skills/` — funções de sistema, voz, mídia, tela e automação
+- `src/betty/skills/registry.py` — registro de skills, execução isolada e threads supervisionadas (reiniciam com backoff se caírem)
+- `src/betty/health.py` e `src/betty/cli.py` — diagnóstico e subcomandos
 
 ## Funções da Betty
 
@@ -57,16 +59,22 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
   - Da meia-noite às 3h59, reclama em níveis crescentes se detectar movimento recente do mouse
   - Entre 4h e 5h59, dá uma última fala de desistência e não repete durante a manhã
   - Adia as falas de atenção enquanto a Betty está falando ou executando uma tarefa
-- Monitor de mouse (`skills/mouse_activity.py`)
-  - `monitor_mouse_activity()` consulta a posição do cursor via `hyprctl`
-  - `mouse_active_within()` considera o PC ativo se o mouse se moveu nos últimos 5 minutos
-- Corretor ortográfico (`skills/spelling.py`)
-  - Monitora campos de texto editáveis expostos pelo AT-SPI, em sessões Wayland e X11
-  - Verifica português brasileiro com um servidor LanguageTool local (`http://127.0.0.1:8081`)
-  - Exibe uma notificação discreta com comentário da Betty e ações para aceitar ou ignorar a correção
-  - Só altera o campo se o texto continuar igual ao que foi verificado; campos sem suporte de acessibilidade e campos de senha são ignorados
-  - O servidor LanguageTool precisa estar instalado e em execução localmente. A URL pode ser alterada com `BETTY_LANGUAGETOOL_URL`, mas deve continuar apontando para um IP loopback (`127.0.0.1` ou `::1`); texto digitado não é enviado a serviços remotos
-  - A captura depende de o aplicativo expor texto editável pelo AT-SPI e de a acessibilidade estar habilitada no ambiente gráfico. Em alguns desktops, é necessário habilitar a acessibilidade nas configurações do sistema; a cobertura pode variar entre aplicativos
+- Atividade do PC sem depender de WM/DE (`skills/mouse_activity.py`, `skills/input_activity.py`)
+  - Lê teclado e mouse direto do kernel (`/dev/input`, evdev em Python puro): funciona no COSMIC, Hyprland, GNOME, KDE, X11 ou Wayland
+  - Guarda só o horário da última atividade; fallback para `IdleSinceHint` do logind, `hyprctl` e `pyautogui` (Windows)
+  - `mouse_active_within()` considera o PC ativo se houve atividade nos últimos 5 minutos
+  - Requisito: `sudo usermod -aG input $USER` e entrar de novo na sessão
+- Bloqueio de tela por `loginctl lock-session` (qualquer DE), com `hyprlock` como fallback
+- Monitor de digitação (`skills/typing/`), **desligado por padrão** (`BETTY_TYPING_MONITOR=1`)
+  - Reconstrói o que você digita a partir do teclado (evdev), sem AT-SPI; layout ABNT2 ou US detectado do COSMIC/`localectl` ou `BETTY_KEYBOARD_LAYOUT`
+  - Quando você para de digitar, a frase vai para o LanguageTool local e a Betty avisa erros por notificação
+  - Com `BETTY_TYPING_SUGGESTIONS=1`, o Qwen local sugere algo útil (no máximo uma vez a cada 15 minutos; só com Ollama em loopback; o trecho é enviado ao Ollama local)
+  - **Quarentena de senhas**: todo trecho começa em quarentena e só é analisado quando deixa de parecer senha (várias palavras reais, nenhum token como `Senha2024`, `Abc@1234`, e-mail). Se você apertar Enter/Tab ou clicar enquanto parece senha, o trecho é descartado sem ser analisado. Depois de um usuário/e-mail + Tab, o campo seguinte é sempre tratado como senha
+  - Pausa sozinho com tela bloqueada ou programas de senha (pinentry, polkit, sudo, ssh, gerenciadores de senha); "Betty, para de olhar" / "pode olhar de novo"
+  - A Betty não grava o que é digitado: nada vai para disco, log, memória, Supabase ou Discord
+  - **A quarentena é uma heurística, não uma garantia de privacidade.** Uma frase-senha feita de palavras comuns separadas por espaço passa pelo detector. Em contextos sensíveis, pause o monitor ou liste o app em `BETTY_TYPING_BLOCKED_APPS`. `hunspell-pt-br` deixa o detector mais preciso, mas não elimina esse limite
+  - Outros limites: trechos podem ficar na RAM do processo até o coletor de lixo liberar (e ir para o swap); a notificação mostra a palavra corrigida e pode ficar no histórico de notificações do ambiente gráfico; o LanguageTool local recebe a frase
+  - LanguageTool: precisa rodar localmente; `BETTY_LANGUAGETOOL_URL` deve apontar para loopback
 
 ### 2. Interação com o usuário
 
@@ -127,6 +135,25 @@ Assistente virtual em Python para controle de sistema, voz, pesquisa, automaçã
 
 - `get_memory(key)`
   - Recupera um valor da memória
+
+- Memória estruturada v2 (`memory_store.py`, SQLite em `~/.local/share/Betty/memory.db`)
+  - Tipos: episódica, semântica, preferência e projeto
+  - Fatos salvos com `save_memory` são espelhados aqui; o `memory.json` antigo é importado uma vez, sem ser apagado
+  - Recuperação automática: memórias relevantes entram no prompt da conversa
+  - Contradições: um valor novo para a mesma chave supera o antigo, que fica no histórico (`betty memoria`)
+  - Memórias episódicas expiram em 90 dias (`keep()` evita); duplicatas são consolidadas ao iniciar
+  - Esquema versionado com migrações automáticas
+
+### Linha de comando
+
+- `betty doctor` — verifica Ollama, modelos, áudio, câmera, Firefox, acesso ao teclado/mouse, LanguageTool, dicionário, Discord e Supabase
+- `betty backup [pasta]` — exporta `memory.json`, `agenda.json` e as memórias estruturadas para um `.zip`
+- `betty restore arquivo.zip` — restaura (faz um backup de segurança antes)
+- `betty memoria [busca]` — lista ou busca memórias e mostra informações que mudaram
+- `betty perfil [padrao|economica|equilibrada|completa|auto]` — perfil de recursos (padrão: `padrao`, comportamento anterior)
+- `betty skills` — estado, intervalo e motivo de pausa de cada funcionalidade; `betty skills pausar|retomar|ativar|desativar|intervalo|auto|motivo <nome>` (use `--perfil` para exceções por perfil)
+- `betty profile [scenarios|live|bench]` — mede consumo real (CPU por thread, RAM, threads, despertares, Ollama separado) com parada automática por temperatura, throttling ou falta de memória
+- Auditoria de consumo e recomendações: [`docs/auditoria-consumo.md`](docs/auditoria-consumo.md)
 
 ### 5. Agenda e lembretes
 
@@ -589,5 +616,7 @@ BETTY_DISCORD_OWNER_ID=...     # seu ID; só você usa o !betty
 - Sem `BETTY_DISCORD_OWNER_ID` ela só conversa; nenhuma ação é executada no PC.
 - `login`/`cadastro` ficam bloqueados pelo Discord (pedem senha no terminal).
 - Desligar/reiniciar continuam exigindo confirmação: `!betty confirmar desligamento`.
-- Os avisos do `attention` (ociosidade, madrugada, uptime) também são enviados ao Discord.
+- Comandos slash: `/betty`, `/status` (CPU, RAM, Ollama, presença), `/agenda` e `/memoria`. Os três últimos são só para o dono e respondem de forma privada.
+- Cada canal/DM tem o próprio contexto de conversa.
+- Avisos espontâneos: `attention` (ociosidade, madrugada, uptime), lembretes, descobertas da autonomia, alertas de CPU/RAM e Ollama fora do ar/de volta.
 - Ative **Message Content Intent** no Developer Portal.

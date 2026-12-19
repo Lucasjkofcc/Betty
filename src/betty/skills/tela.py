@@ -63,6 +63,15 @@ def analyze_screen():
         )
         return result.message.content.strip()
     finally:
-        subprocess.Popen(["ollama", "stop", "moondream:latest"])
+        # Espera o moondream sair da RAM antes de devolver: em seguida o Qwen
+        # costuma ser chamado para comentar a tela, e com o Popen assíncrono os
+        # dois modelos chegavam a ficar carregados ao mesmo tempo.
+        try:
+            subprocess.run(
+                ["ollama", "stop", "moondream:latest"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
         if os.path.exists(path):
             os.remove(path)

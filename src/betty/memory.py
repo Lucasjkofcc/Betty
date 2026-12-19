@@ -41,6 +41,25 @@ def save_memory(key, value):
         )
     except (ImportError, OSError, RuntimeError, ValueError):
         pass
+    _mirror_to_store(key, value)
+
+
+def _mirror_to_store(key, value):
+    """Espelha fatos do usuário na memória estruturada v2, se ela já foi aberta."""
+    if str(key).startswith("autonomy:") or not isinstance(value, (str, int, float)):
+        return
+    try:
+        from . import memory_store
+    except ImportError:
+        return
+    store = memory_store._store
+    if store is None:
+        return
+    kind = "preference" if "favorit" in str(key) or "prefer" in str(key) else "semantic"
+    try:
+        store.remember(kind, f"{key}: {value}", key=str(key), source="user")
+    except Exception as error:
+        print(f"[Betty] Memória estruturada indisponível: {error}")
 
 
 def get_memory(key):

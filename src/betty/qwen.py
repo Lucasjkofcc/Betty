@@ -336,6 +336,24 @@ def analyze_screen():
     return analyze()
 
 
+def _keep_alive():
+    """Tempo que o Qwen fica na RAM após uma resposta.
+
+    Padrão 5m (como antes). No perfil econômico cai para 1m, liberando
+    ~2 GiB mais cedo em máquinas com pouca memória. BETTY_OLLAMA_KEEP_ALIVE manda.
+    """
+    configured = os.environ.get("BETTY_OLLAMA_KEEP_ALIVE", "").strip()
+    if configured:
+        return configured
+    try:
+        from .features import get_manager
+        if get_manager().effective_profile() == "economica":
+            return "1m"
+    except Exception:
+        pass
+    return "5m"
+
+
 def _call_qwen(
     system_prompt,
     user_prompt,
@@ -355,7 +373,7 @@ def _call_qwen(
                 {"role": "user", "content": user_prompt},
             ],
             options={"temperature": temperature, "num_predict": max_tokens},
-            keep_alive="5m",
+            keep_alive=_keep_alive(),
             stream=cancelled is not None,
         )
         if cancelled is None:
@@ -832,6 +850,15 @@ def conversar(texto, history=""):
             "Conhecimentos locais relevantes (não foram pesquisados externamente "
             "agora):\n" + knowledge
         )
+    try:
+        from .memory_store import memory_context
+        lembrancas = memory_context(texto)
+    except ImportError:
+        lembrancas = ""
+    if lembrancas:
+        sections.append(
+            "O que você lembra sobre o usuário (use só se for relevante):\n" + lembrancas
+        )
     sections.append(f"Mensagem atual:\n{texto}")
     response = _call_qwen(
         CONVERSATION_PROMPT,
@@ -980,3 +1007,50 @@ if __name__ == "__main__":
     while True:
         texto = input(">>> ")
         print(classify(texto))
+
+
+TYPING_SUGGESTION_PROMPT = """
+Você é a Betty observando, com permissão, um trecho que o usuário acabou de digitar.
+Se houver uma ajuda curta e realmente útil (ideia, informação faltando, forma mais clara
+de dizer, próximo passo), responda em uma frase de até 25 palavras, em português do Brasil.
+Se não houver nada útil, responda exatamente: NADA
+Nunca repita dados pessoais, senhas, números de documento ou endereços do texto.
+"""
+
+
+def _ollama_is_local():
+    from urllib.parse import urlparse
+    import ipaddress
+
+    host = (
+        os.environ.get("BETTY_OLLAMA_HOST")
+        or os.environ.get("OLLAMA_HOST")
+        or "http://127.0.0.1:11434"
+    )
+    if "://" not in host:
+        host = f"http://{host}"
+    hostname = urlparse(host).hostname or ""
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def sugerir_durante_digitacao(texto):
+    """Sugestão curta sobre um texto digitado; None se não houver nada útil.
+
+    O texto digitado só é enviado a um Ollama em loopback.
+    """
+    if not _ollama_is_local():
+        return None
+    resposta = _call_qwen(
+        TYPING_SUGGESTION_PROMPT,
+        texto[-1200:],
+        temperature=0.3,
+        max_tokens=80,
+    ).strip()
+    if not resposta or resposta.upper().startswith("NADA"):
+        return None
+    return resposta

@@ -4,9 +4,26 @@ import threading
 import sys
 from pathlib import Path
 
+import os
+
 import cv2
 
 from .media import pausar_temporario
+
+# Medido (YuNet 320x240, regime estável, Ryzen 5 5500): com o pool padrão do
+# OpenCV (uma thread por núcleo) cada detecção custava 27–31 ms de CPU, por
+# espera ativa das threads; com 1 thread, ~4,2 ms, com latência de ~4 ms. Mesma
+# detecção, ~7x menos CPU (de ~14% para ~2% de um núcleo a 5 detecções/s).
+# BETTY_OPENCV_THREADS permite outro valor (0 = padrão do OpenCV).
+try:
+    _opencv_threads = int(os.environ.get("BETTY_OPENCV_THREADS", "1"))
+except ValueError:
+    _opencv_threads = 1
+if _opencv_threads > 0:
+    try:
+        cv2.setNumThreads(_opencv_threads)
+    except Exception:
+        pass
 
 
 MODEL_PATH = (
@@ -14,7 +31,34 @@ MODEL_PATH = (
 )
 
 RESOLUCAO = (320, 240)
-INTERVALO = 0.2  # Cerca de 5 detecções por segundo
+INTERVALO = 0.2  # Cerca de 5 detecções por segundo (perfil padrão)
+INTERVALO_BLOQUEADO = 1.0  # tela já bloqueada: basta checar a volta devagar
+ATIVIDADE_RECENTE = 2.0  # teclado/mouse em uso = usuário presente
+
+
+def _intervalo_atual(bloqueado: bool) -> float:
+    from .. import features
+
+    intervalo = features.interval("facial_check", INTERVALO) or INTERVALO
+    return max(intervalo, INTERVALO_BLOQUEADO) if bloqueado else intervalo
+
+
+def _usuario_digitando() -> bool:
+    """True se houve teclado/mouse há pouco (só com o leitor evdev ativo)."""
+    try:
+        from .input_activity import get_reader
+
+        reader = get_reader()
+        last = reader.last_activity if reader.is_running() else None
+    except Exception:
+        return False
+    return last is not None and time.time() - last <= ATIVIDADE_RECENTE
+
+
+def _pode_rodar() -> bool:
+    from .. import features
+
+    return features.should_run("facial_check")
 
 # Estado compartilhado: desativar aguarda a liberação da câmera pelo worker.
 mostrar_deteccao = threading.Event()
@@ -62,16 +106,36 @@ def pausar_e_bloquear():
                 raise ctypes.WinError()
         return
 
-    sp.Popen(
-        ["playerctl", "--all-players", "pause"],
-        stdout=sp.DEVNULL,
-        stderr=sp.DEVNULL,
-    )
-    sp.Popen(
-        ["hyprlock"],
-        stdout=sp.DEVNULL,
-        stderr=sp.DEVNULL,
-    )
+    try:
+        sp.Popen(
+            ["playerctl", "--all-players", "pause"],
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+    except FileNotFoundError:
+        print("[Betty] playerctl não encontrado; mídia não pausada.")
+    lock_screen()
+
+
+def lock_screen() -> bool:
+    """Bloqueia a sessão sem depender do compositor: logind primeiro, hyprlock depois."""
+    try:
+        result = sp.run(
+            ["loginctl", "lock-session"],
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return True
+    except (FileNotFoundError, sp.TimeoutExpired):
+        pass
+    try:
+        sp.Popen(["hyprlock"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        return True
+    except FileNotFoundError:
+        print("[Betty] Não encontrei como bloquear a tela (loginctl/hyprlock).")
+        return False
 
 
 def has_camera() -> bool:
@@ -106,6 +170,10 @@ def facial_check():
     bloqueado = False
 
     while True:
+        if not _pode_rodar():
+            # Pausada/desativada pelo gerenciador: câmera fica liberada.
+            time.sleep(5)
+            continue
         with _facial_check_condition:
             while not _facial_check_enabled:
                 _facial_check_condition.wait()
@@ -140,8 +208,22 @@ def facial_check():
             if not _is_facial_check_enabled():
                 continue
 
+            verificado_em = 0.0
             while _is_facial_check_enabled():
                 inicio = time.monotonic()
+                intervalo = _intervalo_atual(bloqueado)
+
+                if inicio - verificado_em >= 5:
+                    verificado_em = inicio
+                    if not _pode_rodar():
+                        break
+
+                if not mostrar_deteccao.is_set() and _usuario_digitando():
+                    # Alguém está usando o teclado/mouse: não há por que procurar rosto.
+                    ultimo_rosto = time.monotonic()
+                    bloqueado = False
+                    time.sleep(intervalo)
+                    continue
 
                 ret, frame = cap.read()
                 if not _is_facial_check_enabled():
@@ -186,7 +268,7 @@ def facial_check():
                         cv2.destroyAllWindows()
                         janela_aberta = False
 
-                restante = INTERVALO - (time.monotonic() - inicio)
+                restante = intervalo - (time.monotonic() - inicio)
 
                 if restante > 0:
                     time.sleep(restante)

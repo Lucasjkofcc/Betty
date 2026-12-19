@@ -1,0 +1,309 @@
+"""Subcomandos: ``doctor``, ``backup``, ``restore``, ``memoria``, ``skills``, ``perfil``, ``profile``.
+
+Sem subcomando, ``betty`` inicia a assistente normalmente.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+BACKUP_FORMAT = 1
+_SYMBOLS = {"ok": "✔", "aviso": "!", "falha": "✘"}
+
+
+def _legacy_files() -> dict[str, Path]:
+    from .memory import MEMORY_FILE
+    from .skills.agenda import AGENDA_FILE
+
+    return {"memory.json": Path(MEMORY_FILE), "agenda.json": Path(AGENDA_FILE)}
+
+
+def cmd_doctor(_args) -> int:
+    from .health import FAIL, run_all
+
+    checks = run_all()
+    width = max(len(check.name) for check in checks)
+    for check in checks:
+        print(f" {_SYMBOLS.get(check.status, '?')} {check.name.ljust(width)}  {check.detail}")
+        if check.hint and check.status != "ok":
+            print(f"   {' ' * width}  → {check.hint}")
+    failures = sum(1 for check in checks if check.status == FAIL)
+    warnings = sum(1 for check in checks if check.status == "aviso")
+    print(f"\n{len(checks)} verificações: {failures} falha(s), {warnings} aviso(s).")
+    return 1 if failures else 0
+
+
+def create_backup(destination: Path, *, store=None) -> Path:
+    from .memory_store import get_store
+
+    store = store or get_store()
+    destination = Path(destination)
+    if destination.is_dir() or not destination.suffix:
+        destination.mkdir(parents=True, exist_ok=True)
+        destination = destination / time.strftime("betty-backup-%Y%m%d-%H%M%S.zip")
+    included = []
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, path in _legacy_files().items():
+            if path.is_file():
+                archive.write(path, name)
+                included.append(name)
+        archive.writestr(
+            "memories.json",
+            json.dumps(store.export_records(), ensure_ascii=False, indent=1),
+        )
+        included.append("memories.json")
+        archive.writestr(
+            "manifest.json",
+            json.dumps(
+                {"format": BACKUP_FORMAT, "created_at": time.time(), "files": included},
+                indent=1,
+            ),
+        )
+    return destination
+
+
+def restore_backup(source: Path, *, store=None) -> list[str]:
+    from .memory_store import get_store
+
+    store = store or get_store()
+    restored = []
+    with zipfile.ZipFile(source) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        if manifest.get("format") != BACKUP_FORMAT:
+            raise ValueError(f"formato de backup não suportado: {manifest.get('format')}")
+        names = set(archive.namelist())
+        for name, path in _legacy_files().items():
+            if name in names:
+                data = archive.read(name)
+                json.loads(data)  # valida antes de sobrescrever
+                temporary = path.with_suffix(".restore-tmp")
+                temporary.write_bytes(data)
+                temporary.replace(path)
+                restored.append(name)
+        if "memories.json" in names:
+            store.import_records(json.loads(archive.read("memories.json")))
+            restored.append("memories.json")
+    return restored
+
+
+def cmd_backup(args) -> int:
+    path = create_backup(Path(args.destino))
+    print(f"Backup criado: {path}")
+    return 0
+
+
+def cmd_restore(args) -> int:
+    source = Path(args.arquivo)
+    if not source.is_file():
+        print(f"Arquivo não encontrado: {source}")
+        return 1
+    if not args.yes:
+        answer = input(
+            "Isso substitui memória, agenda e memórias estruturadas atuais. "
+            "Um backup automático será feito antes. Continuar? [s/N] "
+        )
+        if answer.strip().lower() not in {"s", "sim", "y", "yes"}:
+            print("Cancelado.")
+            return 1
+    from .platform import betty_data_dir
+
+    safety = create_backup(betty_data_dir() / "backups")
+    print(f"Backup de segurança: {safety}")
+    restored = restore_backup(source)
+    print(f"Restaurado: {', '.join(restored) or 'nada'}")
+    return 0
+
+
+def cmd_memoria(args) -> int:
+    from .memory_store import get_store
+
+    store = get_store()
+    if args.buscar:
+        records = store.recall(" ".join(args.buscar), limit=20)
+    else:
+        records = store.active()
+    for record in records:
+        expires = (
+            f" (expira {time.strftime('%Y-%m-%d', time.localtime(record.expires_at))})"
+            if record.expires_at else ""
+        )
+        print(f"#{record.id} [{record.kind}] {record.content}{expires}")
+    conflicts = store.conflicts()
+    if conflicts and not args.buscar:
+        print("\nInformações que mudaram (a mais nova vale):")
+        for conflict in conflicts:
+            print(f"  {conflict.key}: “{conflict.previous.content}” → “{conflict.current.content}”")
+    return 0
+
+
+def _feature_name(raw: str) -> str:
+    from .features import resolve
+
+    feature = resolve(raw)
+    if feature is None:
+        raise SystemExit(f"Funcionalidade desconhecida: {raw} (veja `betty skills`).")
+    return feature.name
+
+
+def _fmt_interval(seconds) -> str:
+    if not seconds:
+        return "—"
+    if seconds < 1:
+        return f"{1 / seconds:.0f}/s"
+    if seconds < 120:
+        return f"{seconds:.0f}s"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f}min"
+    return f"{seconds / 3600:.0f}h"
+
+
+def cmd_skills(args) -> int:
+    from .features import FEATURES, get_manager
+
+    manager = get_manager()
+    action = args.acao
+    if action in (None, "listar"):
+        print(f"Perfil: {manager.profile()} (efetivo: {manager.effective_profile()})\n")
+        for name in FEATURES:
+            st = manager.status(name)
+            reason = f" — {st['reason']}" if st["reason"] else ""
+            print(f" {name:<19} {st['state']:<11} {_fmt_interval(st['interval']):>7}  "
+                  f"[{st['classification']}]{reason}")
+        return 0
+    if action == "consumo":
+        print("Consumo aproximado medido na Betty em execução: use `betty profile live`.")
+        return 0
+    if not args.nome:
+        raise SystemExit("Informe a funcionalidade.")
+    name = _feature_name(args.nome)
+    profile = args.perfil
+    if action == "pausar":
+        minutes = float(args.valor) if args.valor else None
+        manager.pause(name, minutes=minutes, reason=args.motivo or "")
+        print(f"{name} pausada" + (f" por {minutes:g} min." if minutes else " até você retomar."))
+    elif action == "retomar":
+        manager.resume(name)
+        print(f"{name} retomada.")
+    elif action in ("ativar", "desativar"):
+        manager.set_enabled(name, action == "ativar", profile=profile)
+        print(f"{name} {action[:-1]}da no perfil {profile or manager.profile()}.")
+    elif action == "padrao":
+        manager.set_enabled(name, None, profile=profile)
+        manager.set_interval(name, None, profile=profile)
+        manager.set_auto(name, None, profile=profile)
+        print(f"Exceções de {name} removidas.")
+    elif action == "intervalo":
+        if not args.valor:
+            raise SystemExit("Informe o intervalo em segundos.")
+        manager.set_interval(name, float(args.valor), profile=profile)
+        print(f"Intervalo de {name}: {_fmt_interval(float(args.valor))}.")
+    elif action == "auto":
+        value = (args.valor or "").lower() in {"on", "sim", "1", "true", "liga"}
+        manager.set_auto(name, value, profile=profile)
+        print(f"Execução automática de {name}: {'ligada' if value else 'só sob demanda'}.")
+    elif action == "motivo":
+        st = manager.status(name)
+        print(f"{name}: {st['state']}" + (f" — {st['reason']}" if st["reason"] else ""))
+    return 0
+
+
+def cmd_perfil(args) -> int:
+    from .features import get_manager, machine_profile
+
+    manager = get_manager()
+    if args.nome:
+        manager.set_profile(args.nome)
+        print(f"Perfil definido: {args.nome}. Reinicie a Betty para Discord e voz; o resto muda na hora.")
+    else:
+        print(f"Perfil atual: {manager.profile()} (efetivo: {manager.effective_profile()})")
+        print(f"Recomendado para esta máquina: {machine_profile()}")
+    return 0
+
+
+def cmd_profile(args) -> int:
+    from .diagnostics import profile as prof
+
+    if args.modo == "live":
+        report = prof.run_live(args.segundos, pid=args.pid)
+    elif args.modo == "bench":
+        report = {"system": prof.sampler.system_snapshot(), "bench": prof.run_bench()}
+    else:
+        print("Medindo cenários isolados (dados temporários; a Betty real não é afetada)…")
+        profiles = None
+        if args.perfis:
+            from .diagnostics.harness import FEATURES as HARNESS
+            from .features import FEATURES
+
+            profiles = {}
+            for name in ("economica", "equilibrada", "completa"):
+                enabled = []
+                for feature in FEATURES:
+                    harness_name = {"battery_monitor": "battery"}.get(feature, feature)
+                    on = FEATURES[feature].profiles.get(name, (True, None))[0]
+                    if on and harness_name in HARNESS:
+                        enabled.append(harness_name)
+                profiles[name] = ["core", "memory_store"] + enabled
+        report = prof.run_scenarios(args.segundos, profiles=profiles)
+    path = prof.save_report(report, args.modo)
+    print(prof.render_markdown(report))
+    print(f"Relatório salvo em {path} (e .md ao lado).")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="betty", description="Assistente Betty")
+    sub = parser.add_subparsers(dest="comando")
+    sub.add_parser("doctor", help="verifica dependências e configuração").set_defaults(func=cmd_doctor)
+    backup = sub.add_parser("backup", help="exporta memória, agenda e memórias estruturadas")
+    backup.add_argument("destino", nargs="?", default=".")
+    backup.set_defaults(func=cmd_backup)
+    restore = sub.add_parser("restore", help="restaura um backup")
+    restore.add_argument("arquivo")
+    restore.add_argument("-y", "--yes", action="store_true", help="não pedir confirmação")
+    restore.set_defaults(func=cmd_restore)
+    memoria = sub.add_parser("memoria", help="lista ou busca memórias estruturadas")
+    memoria.add_argument("buscar", nargs="*")
+    memoria.set_defaults(func=cmd_memoria)
+    skills = sub.add_parser("skills", help="estado, pausa e configuração das funcionalidades")
+    skills.add_argument("acao", nargs="?", choices=[
+        "listar", "pausar", "retomar", "ativar", "desativar", "intervalo", "auto",
+        "motivo", "padrao", "consumo",
+    ])
+    skills.add_argument("nome", nargs="?")
+    skills.add_argument("valor", nargs="?", help="minutos (pausar), segundos (intervalo) ou on/off (auto)")
+    skills.add_argument("--motivo", default="")
+    skills.add_argument("--perfil", default=None, help="aplica a exceção só a este perfil")
+    skills.set_defaults(func=cmd_skills)
+    perfil = sub.add_parser("perfil", help="mostra ou define o perfil de recursos")
+    perfil.add_argument("nome", nargs="?", choices=["padrao", "economica", "equilibrada", "completa", "auto"])
+    perfil.set_defaults(func=cmd_perfil)
+    profile = sub.add_parser("profile", help="mede o consumo real (cenários, Betty em execução ou benchmarks)")
+    profile.add_argument("modo", nargs="?", default="scenarios", choices=["scenarios", "live", "bench"])
+    profile.add_argument("--segundos", type=float, default=15.0)
+    profile.add_argument("--pid", type=int, default=None)
+    profile.add_argument("--perfis", action="store_true", help="inclui os cenários por perfil")
+    profile.set_defaults(func=cmd_profile)
+    return parser
+
+
+def dispatch(argv: list[str]) -> int | None:
+    """Executa um subcomando; retorna None se não houver (iniciar a Betty)."""
+    if not argv:
+        return None
+    parser = build_parser()
+    if argv[0] not in {"doctor", "backup", "restore", "memoria", "skills", "perfil", "profile", "-h", "--help"}:
+        return None
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(dispatch(sys.argv[1:]) or 0)

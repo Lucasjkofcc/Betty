@@ -254,10 +254,13 @@ def start_auto_sync() -> None:
     interval = max(5.0, interval)
 
     def loop() -> None:
+        from . import features
+
         while not _stop_event.is_set():
-            synchronize_now()
+            if features.should_run("sync"):
+                synchronize_now()
             _wake_event.clear()
-            _wake_event.wait(interval)
+            _wake_event.wait(max(5.0, features.interval("sync", interval) or interval))
 
     _auto_thread = threading.Thread(
         target=loop,

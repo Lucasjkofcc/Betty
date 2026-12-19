@@ -5,8 +5,11 @@
   e as respostas da Betty voltam no Discord (sem falar em voz alta).
   Comandos só funcionam com BETTY_DISCORD_OWNER_ID definido; sem ele, a Betty
   só conversa (nenhuma ação no PC).
-- Os avisos do `attention` (ociosidade, madrugada, uptime) também são enviados
-  para o Discord, além da fala normal.
+- Comandos slash: /betty, /status, /agenda e /memoria (os três últimos só para o
+  dono, com respostas visíveis apenas para ele).
+- Cada canal/DM tem o próprio contexto de conversa.
+- Avisos espontâneos: ociosidade/madrugada/uptime (attention), lembretes,
+  descobertas da autonomia, alertas de recursos e Ollama fora do ar.
 
 Este módulo é independente do projeto `discord_integration` (que controla o PC).
 Use um bot/token próprio da Betty.
@@ -38,8 +41,10 @@ bot = discord.Client(intents=intents)
 _command_handler = None  # callable(texto) -> list[str]; vem do main.py
 _loop: asyncio.AbstractEventLoop | None = None
 _thread: threading.Thread | None = None
-_history: deque[str] = deque(maxlen=HISTORY_LINES)
+# Contexto de conversa separado por canal/DM.
+_histories: dict[int, deque[str]] = {}
 _history_lock = threading.Lock()
+_commands_synced = False
 _model_lock = threading.Lock()
 
 
@@ -83,16 +88,25 @@ def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
     return chunks
 
 
-def _ask_betty(prompt: str) -> str:
+def _channel_history(channel_id: int) -> deque[str]:
+    with _history_lock:
+        history = _histories.get(channel_id)
+        if history is None:
+            history = _histories[channel_id] = deque(maxlen=HISTORY_LINES)
+        return history
+
+
+def _ask_betty(prompt: str, channel_id: int = 0) -> str:
     from ..qwen import conversar
 
+    history = _channel_history(channel_id)
     with _model_lock:
         with _history_lock:
-            context = "\n".join(_history)
+            context = "\n".join(history)
         answer = conversar(prompt, context)
     with _history_lock:
-        _history.append(f"Usuário: {prompt}")
-        _history.append(f"Betty: {answer}")
+        history.append(f"Usuário: {prompt}")
+        history.append(f"Betty: {answer}")
     return answer
 
 
@@ -135,9 +149,114 @@ def send_to_discord(text: str) -> bool:
     return True
 
 
+tree = discord.app_commands.CommandTree(bot)
+
+
+def _is_owner(user_id: int) -> bool:
+    owner_id = _env_int("BETTY_DISCORD_OWNER_ID")
+    return owner_id is not None and user_id == owner_id
+
+
+def format_reminders(reminders: list[dict], limit: int = 15) -> str:
+    if not reminders:
+        return "Nenhum lembrete pendente."
+    lines = [
+        f"• {item.get('due_at', '?').replace('T', ' ')[:16]} — {item.get('title', '')}"
+        for item in reminders[:limit]
+    ]
+    if len(reminders) > limit:
+        lines.append(f"… e mais {len(reminders) - limit}.")
+    return "\n".join(lines)
+
+
+def format_memories(query: str | None) -> str:
+    from ..memory_store import get_store
+
+    store = get_store()
+    records = store.recall(query, limit=10) if query else store.active()[:15]
+    if not records:
+        return "Não encontrei nada na memória."
+    return "\n".join(f"• [{record.kind}] {record.content}" for record in records)
+
+
+async def _owner_only(interaction: discord.Interaction) -> bool:
+    if _is_owner(interaction.user.id):
+        return True
+    await interaction.response.send_message(
+        "Só o meu mestre pode usar isso, eu diria.", ephemeral=True
+    )
+    return False
+
+
+async def _reply_chunks(interaction: discord.Interaction, text: str) -> None:
+    chunks = split_message(text) or ["(sem resposta)"]
+    await interaction.followup.send(chunks[0], ephemeral=True)
+    for chunk in chunks[1:]:
+        await interaction.followup.send(chunk, ephemeral=True)
+
+
+@tree.command(name="status", description="CPU, RAM e estado do Ollama")
+async def slash_status(interaction: discord.Interaction):
+    if not await _owner_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    from ..health import status_summary
+
+    await _reply_chunks(interaction, await asyncio.to_thread(status_summary))
+
+
+@tree.command(name="agenda", description="Lembretes pendentes")
+async def slash_agenda(interaction: discord.Interaction):
+    if not await _owner_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    from .agenda import list_pending_reminders
+
+    reminders = await asyncio.to_thread(list_pending_reminders)
+    await _reply_chunks(interaction, format_reminders(reminders))
+
+
+@tree.command(name="memoria", description="O que a Betty lembra (opcionalmente, busque algo)")
+@discord.app_commands.describe(busca="assunto a procurar")
+async def slash_memoria(interaction: discord.Interaction, busca: str | None = None):
+    if not await _owner_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    await _reply_chunks(interaction, await asyncio.to_thread(format_memories, busca))
+
+
+@tree.command(name="betty", description="Fale com a Betty (o dono também pode dar comandos)")
+@discord.app_commands.describe(texto="mensagem ou comando")
+async def slash_betty(interaction: discord.Interaction, texto: str):
+    if not _is_allowed(interaction.user.id):
+        await interaction.response.send_message("Sem permissão.", ephemeral=True)
+        return
+    await interaction.response.defer(thinking=True)
+    try:
+        if _commands_enabled(interaction.user.id):
+            answers = await asyncio.to_thread(_command_handler, texto)
+            answer = "\n".join(item for item in answers if item and item.strip())
+        else:
+            answer = await asyncio.to_thread(_ask_betty, texto, interaction.channel_id or 0)
+    except Exception as error:
+        print(f"[Betty Discord] Erro no /betty: {error}")
+        answer = "Algo deu errado por aqui. Veja o terminal da Betty, eu diria."
+    chunks = split_message(answer) or ["✅"]
+    for chunk in chunks:
+        await interaction.followup.send(chunk)
+
+
 @bot.event
 async def on_ready():
+    global _commands_synced
     print(f"[Betty Discord] Conectada como {bot.user}")
+    if not _commands_synced:
+        try:
+            synced = await tree.sync()
+            _commands_synced = True
+            print(f"[Betty Discord] {len(synced)} comandos slash registrados.")
+        except discord.HTTPException as error:
+            print(f"[Betty Discord] Não consegui registrar os comandos slash: {error}")
 
 
 def _commands_enabled(author_id: int) -> bool:
@@ -181,7 +300,7 @@ async def on_message(message: discord.Message):
                 answers = await asyncio.to_thread(_command_handler, prompt)
                 answer = "\n".join(item for item in answers if item and item.strip())
             else:
-                answer = await asyncio.to_thread(_ask_betty, prompt)
+                answer = await asyncio.to_thread(_ask_betty, prompt, message.channel.id)
         except Exception as error:
             print(f"[Betty Discord] Erro ao processar o comando: {error}")
             await message.reply(

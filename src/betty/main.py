@@ -60,7 +60,6 @@ else:
         monitor_mouse_activity,
         mouse_active_within,
         set_facial_check_enabled,
-        monitor_spelling,
         register_interaction,
         initialize_application_index,
         stop_application_index,
@@ -123,6 +122,8 @@ from .qwen import (
 )
 
 from .memory import save_memory, get_memory
+from .app_logging import log_event
+from . import features
 from .reminder_parser import parse_simple_reminder
 from .skills.autonomy import (
     AutonomyManager,
@@ -151,6 +152,9 @@ stop_voice_listener = threading.Event()
 voice_listener_thread = None
 voice_commands = queue.Queue()
 text_commands = queue.Queue()
+# Acorda o laço principal assim que chega um comando (em vez de checar 10x/s).
+_command_ready = threading.Event()
+MAIN_IDLE_WAIT = 0.5
 shutdown_requested = threading.Event()
 battery_available = False
 pending_critical_action = None
@@ -203,6 +207,7 @@ def _autonomy_announce(record):
         f"{explanation[:320]}"
     )
     print(f"[Betty] {message}")
+    _notify_discord(f"🔎 {message}")
     if not is_android():
         speak(message)
 
@@ -218,7 +223,11 @@ def _get_autonomy_manager():
             ),
             is_busy=_autonomy_busy,
             announce=_autonomy_announce,
+            should_run=lambda: features.should_run("autonomy"),
         )
+        intervalo = features.interval("autonomy")
+        if intervalo:
+            _autonomy_manager.interval_seconds = max(_autonomy_manager.interval_seconds, intervalo)
     return _autonomy_manager
 
 
@@ -268,34 +277,68 @@ def responder(texto, *, personalizar=True, fala=None):
         retomar_temporario()
 
 def monitor(*, check_battery: bool):
+    if not check_battery:
+        return  # sem bateria não há o que monitorar: a thread não precisa existir
     while True:
-        bateria = battery_check() if check_battery else None
+        bateria = battery_check() if features.should_run("battery_monitor") else None
 
         if bateria:
             print(f"[Betty] {bateria}")
             speak(bateria)
 
-        time.sleep(40)
+        time.sleep(features.interval("battery_monitor", 40) or 40)
+
+
+SCREEN_PRESENCE_WINDOW = 10 * 60
+
+
+def _screen_monitor_skip_reason():
+    """Motivo para adiar o comentário periódico da tela (nada é desativado)."""
+    if not session_screen_complaints_enabled:
+        return "desativado nesta sessão"
+    if not features.should_run("screen_monitor"):
+        return "pausado/desativado no gerenciador"
+    if features.memory_pressure():
+        return features.memory_pressure()
+    try:
+        from .skills.mouse_activity import activity_backend
+        if activity_backend() and not mouse_active_within(SCREEN_PRESENCE_WINDOW):
+            return "usuário ausente"
+    except Exception:
+        pass
+    if task_in_progress.is_set() or is_speaking.is_set():
+        return "Betty ocupada"
+    return None
 
 
 def monitor_screen():
     while True:
-        time.sleep(random.randint(10 * 60, 30 * 60))
-        if not session_screen_complaints_enabled:
+        media = features.interval("screen_monitor", 20 * 60) or 20 * 60
+        time.sleep(random.uniform(media * 0.5, media * 1.5))
+        motivo = _screen_monitor_skip_reason()
+        if motivo:
             continue
 
-        screen_task_in_progress.set()
-        try:
-            descricao = analyze_screen()
-            if not descricao:
-                print("[Betty] A análise da tela não retornou uma descrição.")
-                continue
+        with features.heavy_task("screen-monitor") as livre:
+            if not livre:
+                continue  # outra tarefa pesada (Qwen/visão/navegador) em andamento
+            _comentar_tela_periodicamente()
 
-            responder(comentar_tela(descricao), personalizar=False)
-        except Exception as error:
-            print(f"[Betty] Erro ao analisar a tela: {error}")
-        finally:
-            screen_task_in_progress.clear()
+
+def _comentar_tela_periodicamente():
+    screen_task_in_progress.set()
+    try:
+        descricao = analyze_screen()
+        if not descricao:
+            print("[Betty] A análise da tela não retornou uma descrição.")
+            return
+
+        responder(comentar_tela(descricao), personalizar=False)
+    except Exception as error:
+        print(f"[Betty] Erro ao analisar a tela: {error}")
+    finally:
+        screen_task_in_progress.clear()
+
 
 def _is_pause_media_command(comando):
     normalized = unicodedata.normalize("NFD", comando.casefold())
@@ -478,10 +521,113 @@ def _normalize_feature_command(comando):
     return re.sub(r"\s+", " ", normalized).strip(" \t.,!?;:")
 
 
+_TYPING_TARGET = re.compile(
+    r"\b(?:olhar|olhando|olha|digitacao|digitando|digito|corretor|teclado)\b"
+)
+_TYPING_PAUSE = re.compile(
+    r"\b(?:para|pare|parar|desativ\w*|desliga\w*|nao)\b.{0,25}"
+    r"\b(?:olhar|olhando|olha|digitacao|digitando|digito|corretor|teclado)\b"
+)
+_TYPING_RESUME = re.compile(
+    r"\b(?:pode|volta\w*|ativ\w*|reativ\w*|liga\w*|retoma\w*)\b.{0,25}"
+    r"\b(?:olhar|olhando|olha|digitacao|digitando|digito|corretor|teclado)\b"
+)
+
+
+def _handle_typing_monitor_command(normalized):
+    if not _TYPING_TARGET.search(normalized) or re.search(r"\b(?:tela|janela|screen)\b", normalized):
+        return False
+    pausing = bool(_TYPING_PAUSE.search(normalized))
+    resuming = bool(_TYPING_RESUME.search(normalized)) and not pausing
+    if not pausing and not resuming:
+        return False
+    from .skills.typing.monitor import get_monitor
+
+    monitor_digitacao = get_monitor()
+    if monitor_digitacao is None:
+        responder(
+            finalizar_resposta(
+                "O monitor de digitação não está ligado. Defina BETTY_TYPING_MONITOR=1."
+            ),
+            personalizar=False,
+        )
+        return True
+    if pausing:
+        monitor_digitacao.pause()
+        mensagem = "Parei de olhar o que você digita. O que estava em memória foi apagado."
+    else:
+        monitor_digitacao.resume()
+        mensagem = "Voltei a olhar o que você digita."
+    responder(finalizar_resposta(mensagem), personalizar=False)
+    return True
+
+
+_FEATURE_PAUSE = re.compile(r"\b(?:pausa|pausar|pause|suspend\w*)\b")
+_FEATURE_RESUME = re.compile(r"\b(?:retoma|retomar|retome|despausa\w*|continua\w*)\b")
+_FEATURE_MINUTES = re.compile(r"\bpor\s+(\d+)\s*(min|minutos?|h|horas?)\b")
+_FEATURE_STATUS = re.compile(
+    r"\b(?:status|estado)\s+(?:das?\s+)?(?:skills?|funcionalidades|funcoes|recursos)\b"
+)
+_FEATURE_WHY = re.compile(r"\bpor\s*que\b.*\b(?:pausad\w*|desativad\w*|parad\w*|desligad\w*)\b")
+_FEATURE_PROFILE = re.compile(r"\b(?:perfil|modo)\s+(economic\w*|equilibrad\w*|complet\w*|padrao|auto\w*)\b")
+
+
+def _handle_feature_manager_command(normalized):
+    """Pausar/retomar/consultar funcionalidades por voz ou texto."""
+    manager = features.get_manager()
+    if _FEATURE_STATUS.search(normalized):
+        linhas = []
+        for nome in features.FEATURES:
+            st = manager.status(nome)
+            if st["state"] != "ativa":
+                linhas.append(f"{st['label']}: {st['state']} ({st['reason']})")
+        perfil = manager.effective_profile()
+        texto = f"Perfil {perfil}. " + (
+            "; ".join(linhas) if linhas else "Todas as funcionalidades estão ativas."
+        )
+        responder(texto, personalizar=False)
+        return True
+    perfil = _FEATURE_PROFILE.search(normalized)
+    if perfil and re.search(r"\b(?:usa|use|ativa|muda|troca|coloca|liga)\w*\b", normalized):
+        nome = {"econ": "economica", "equi": "equilibrada", "comp": "completa",
+                "padr": "padrao", "auto": "auto"}[perfil.group(1)[:4]]
+        manager.set_profile(nome)
+        responder(f"Perfil de recursos alterado para {nome}.", personalizar=False)
+        return True
+    pausing = bool(_FEATURE_PAUSE.search(normalized))
+    resuming = bool(_FEATURE_RESUME.search(normalized))
+    asking = bool(_FEATURE_WHY.search(normalized))
+    if not (pausing or resuming or asking):
+        return False
+    feature = features.resolve(normalized)
+    if feature is None:
+        return False
+    if asking:
+        st = manager.status(feature.name)
+        motivo = st["reason"] or "não está pausada"
+        responder(f"{feature.label.capitalize()}: {st['state']}, {motivo}.", personalizar=False)
+    elif pausing:
+        minutos = None
+        match = _FEATURE_MINUTES.search(normalized)
+        if match:
+            minutos = float(match.group(1)) * (60 if match.group(2).startswith("h") else 1)
+        manager.pause(feature.name, minutes=minutos, reason="pausada por comando")
+        quando = f" por {minutos:g} minutos" if minutos else " até você pedir para retomar"
+        responder(f"{feature.label.capitalize()} pausada{quando}.", personalizar=False)
+    else:
+        manager.resume(feature.name)
+        responder(f"{feature.label.capitalize()} retomada.", personalizar=False)
+    return True
+
+
 def _handle_session_feature_command(comando):
     global session_attention_enabled, session_screen_complaints_enabled
 
     normalized = _normalize_feature_command(comando)
+    if _handle_typing_monitor_command(normalized):
+        return True
+    if _handle_feature_manager_command(normalized):
+        return True
     disable_marker = re.search(
         r"\b(?:desativ(?:a|ar|e)|desliga|pare|para|off|desabilit(?:a|ar|e)|"
         r"não (?:faça|faca|reclame)|nao (?:faca|reclame)|stop|disable)\b",
@@ -1684,6 +1830,44 @@ def _processar_comando(comando):
         _emit(resposta)
 
 
+def _notify_discord(texto):
+    """Envia um aviso espontâneo ao Discord, se a integração estiver ativa."""
+    try:
+        from .skills.discordia import send_to_discord
+    except Exception:
+        return False
+    try:
+        return send_to_discord(texto)
+    except Exception as error:
+        print(f"[Betty Discord] Falha ao enviar aviso: {error}")
+        return False
+
+
+OLLAMA_HEALTH_INTERVAL = 60.0
+
+
+def _monitor_ollama_health():
+    """Avisa (terminal, log e Discord) quando o Ollama cai ou volta."""
+    from .health import ollama_models
+
+    online = None
+    while not shutdown_requested.is_set():
+        if not features.should_run("ollama_health"):
+            shutdown_requested.wait(60)
+            continue
+        current = ollama_models(timeout=3) is not None
+        if online is not None and current != online:
+            if current:
+                mensagem = "O Ollama voltou. Já posso pensar de novo, eu diria."
+            else:
+                mensagem = "O Ollama está indisponível; minhas respostas inteligentes vão falhar até ele voltar."
+            print(f"[Betty] {mensagem}")
+            log_event("ollama_status_changed", online=current)
+            _notify_discord(mensagem)
+        online = current
+        shutdown_requested.wait(features.interval("ollama_health", OLLAMA_HEALTH_INTERVAL) or OLLAMA_HEALTH_INTERVAL)
+
+
 def processar_comando(comando):
     global _active_user_thread_id
     with _command_lock:
@@ -1703,7 +1887,28 @@ def processar_comando(comando):
                 observe_interest_message(comando)
             except (OSError, RuntimeError, ValueError) as error:
                 print(f"[Betty Autonomy] Não consegui atualizar o perfil de interesses: {error}")
-            _processar_comando(comando)
+            started = time.monotonic()
+            try:
+                _processar_comando(comando)
+            except Exception as error:
+                # Uma skill quebrada não pode derrubar o loop principal.
+                log_event(
+                    "command_failed",
+                    level=40,
+                    error=type(error).__name__,
+                    detail=str(error)[:300],
+                    duration=round(time.monotonic() - started, 3),
+                )
+                print(f"[Betty] Erro ao executar o comando: {type(error).__name__}: {error}")
+                responder(
+                    "Algo quebrou enquanto eu fazia isso. O erro foi registrado no log, eu diria.",
+                    personalizar=False,
+                )
+            else:
+                log_event(
+                    "command_completed",
+                    duration=round(time.monotonic() - started, 3),
+                )
         finally:
             _active_user_thread_id = previous_user_thread_id
             task_in_progress.clear()
@@ -1746,6 +1951,7 @@ def _listen_for_voice_command():
             voice_commands.put(comando)
     finally:
         voice_listener_active.clear()
+        _command_ready.set()
 
 
 def _read_text_commands():
@@ -1758,6 +1964,7 @@ def _read_text_commands():
 
         if comando.strip():
             text_commands.put(comando.strip())
+            _command_ready.set()
 
 
 def main():
@@ -1780,7 +1987,7 @@ def main():
         processar_comando(comando)
         return
 
-    if modo_voz and not (
+    if modo_voz and features.should_run("voice") and not (
         is_speaking.is_set()
         or audio_queue.unfinished_tasks > 0
         or voice_listener_active.is_set()
@@ -1788,6 +1995,7 @@ def main():
         voice_listener_active.set()
         voice_listener_thread = threading.Thread(
             target=_listen_for_voice_command,
+            name="betty-voice",
             daemon=True,
         )
         voice_listener_thread.start()
@@ -1805,13 +2013,19 @@ def _announce_reminders(lembretes):
             f"Mestre, está na hora de {itens}. Não me faça repetir, "
             "criatura problemática, eu diria."
         )
-        responder(finalizar_resposta(mensagem), personalizar=False)
+        texto_final = finalizar_resposta(mensagem)
+        _notify_discord(f"⏰ {texto_final}")
+        responder(texto_final, personalizar=False)
     finally:
         task_in_progress.clear()
 
 
 def run():
     global battery_available, _resource_monitor, _shutdown_full_sync, _autonomy_manager
+    from .cli import dispatch
+    exit_code = dispatch(sys.argv[1:])
+    if exit_code is not None:
+        raise SystemExit(exit_code)
     _shutdown_full_sync = True
     _shutdown_in_progress.clear()
     from .app_logging import configure_logging, log_event
@@ -1840,6 +2054,15 @@ def run():
         print(f"[Betty] Não foi possível carregar o índice de aplicativos: {error}")
 
     battery_available = has_battery()
+
+    try:
+        from .memory_store import get_store
+        memoria = get_store()
+        removidas = memoria.purge_expired() + memoria.consolidate()
+        if removidas:
+            log_event("memory_maintenance", removed=removidas)
+    except Exception as error:
+        print(f"[Betty] Memória estruturada indisponível: {error}")
 
     try:
         from .sync_service import get_sync
@@ -1887,9 +2110,15 @@ def run():
     try:
         from .resource_monitor import ResourceMonitor
         _resource_monitor = ResourceMonitor(
-            announce=lambda message: speak(message),
+            announce=lambda message: (_notify_discord(f"⚠️ {message}"), speak(message)),
             shutdown=resource_shutdown,
         )
+        intervalo_atual = getattr(_resource_monitor, "check_interval", None)
+        if isinstance(intervalo_atual, (int, float)):
+            _resource_monitor.check_interval = max(
+                intervalo_atual,
+                features.interval("resource_monitor", intervalo_atual) or 0,
+            )
         _resource_monitor.start()
         if not _resource_monitor.available:
             print(f"[Betty] {_resource_monitor.error}")
@@ -1907,73 +2136,67 @@ def run():
     else:
         print("[Betty] Bateria não detectada; funções de bateria desativadas.")
 
-    facial_check_thread = threading.Thread(
-        target=facial_check,
-        daemon=True,
-    )
-    facial_check_thread.start()
+    from .skills.registry import safe_thread
 
-    monitor_thread = threading.Thread(
-        target=monitor,
-        kwargs={"check_battery": battery_available},
-        daemon=True,
-    )
-    monitor_thread.start()
-
-    screen_monitor_thread = threading.Thread(target=monitor_screen, daemon=True)
-    screen_monitor_thread.start()
-    mouse_activity_thread = threading.Thread(
-        target=monitor_mouse_activity,
-        daemon=True,
-    )
-    mouse_activity_thread.start()
-    if sys.platform.startswith("linux"):
-        spelling_thread = threading.Thread(
-            target=monitor_spelling,
-            daemon=True,
+    def _betty_busy():
+        return (
+            task_in_progress.is_set()
+            or screen_task_in_progress.is_set()
+            or is_speaking.is_set()
+            or audio_queue.unfinished_tasks > 0
         )
-        spelling_thread.start()
-    attention_thread = threading.Thread(
-        target=monitor_attention,
+
+    # Cada serviço de fundo é supervisionado: se cair, é reiniciado com backoff
+    # em vez de morrer em silêncio ou derrubar a Betty.
+    safe_thread(facial_check, name="facial-check", stop_event=shutdown_requested)
+    safe_thread(
+        monitor,
+        name="monitor",
+        kwargs={"check_battery": battery_available},
+        stop_event=shutdown_requested,
+    )
+    safe_thread(monitor_screen, name="screen-monitor", stop_event=shutdown_requested)
+    safe_thread(monitor_mouse_activity, name="input-activity", stop_event=shutdown_requested)
+    if sys.platform.startswith("linux"):
+        from .skills.typing.monitor import monitor_typing
+        safe_thread(monitor_typing, name="typing", stop_event=shutdown_requested)
+    safe_thread(
+        monitor_attention,
+        name="attention",
         args=(
-            lambda: (
-                task_in_progress.is_set()
-                or screen_task_in_progress.is_set()
-                or is_speaking.is_set()
-                or audio_queue.unfinished_tasks > 0
-            ),
+            _betty_busy,
             mouse_active_within,
-            lambda: session_attention_enabled,
+            lambda: session_attention_enabled and features.should_run("attention"),
         ),
-        daemon=True,
+        stop_event=shutdown_requested,
     )
-    attention_thread.start()
-    try:
-        from .skills.discordia import start_discord
-        start_discord(executar_comando_remoto)
-    except Exception as error:
-        print(f"[Betty] Integração com o Discord indisponível: {error}")
-    reminder_thread = threading.Thread(
-        target=monitor_reminders,
-        args=(
-            lambda: (
-                task_in_progress.is_set()
-                or screen_task_in_progress.is_set()
-                or is_speaking.is_set()
-                or audio_queue.unfinished_tasks > 0
-            ),
-            lambda lembretes: _announce_reminders(lembretes),
-        ),
-        daemon=True,
+    if features.should_run("discord"):
+        try:
+            from .skills.discordia import start_discord
+            start_discord(executar_comando_remoto)
+        except Exception as error:
+            print(f"[Betty] Integração com o Discord indisponível: {error}")
+    else:
+        print(f"[Betty] Discord: {features.get_manager().status('discord')['reason']}.")
+    safe_thread(
+        monitor_reminders,
+        name="reminders",
+        args=(_betty_busy, lambda lembretes: _announce_reminders(lembretes)),
+        kwargs={"interval": int(features.interval("reminders", 15) or 15)},
+        stop_event=shutdown_requested,
     )
-    reminder_thread.start()
+    perfil = features.get_manager().effective_profile()
+    print(f"[Betty] Perfil de recursos: {perfil} (betty skills mostra o estado de cada funcionalidade).")
+    safe_thread(_monitor_ollama_health, name="ollama-health", stop_event=shutdown_requested)
 
     try:
         while True:
             if shutdown_requested.is_set():
                 break
+            _command_ready.clear()
             main()
-            time.sleep(0.1) # Cpu friendly
+            if voice_commands.empty() and text_commands.empty():
+                _command_ready.wait(MAIN_IDLE_WAIT)
 
     except KeyboardInterrupt:
         keyboard_shutdown = True

@@ -972,6 +972,26 @@ def _safe_search(
     elif news_mode:
         query += f" notícias recentes {datetime.now().astimezone().year}"
     search_url = "https://www.google.com/search?q=" + quote_plus(query)
+    # Se o navegador não estava aberto, fecha ao terminar: antes ele ficava
+    # residente (≥300 MiB medidos) até alguém fechá-lo.
+    try:
+        browser_was_open = bool(browser_skill.get_current_url())
+    except Exception:
+        browser_was_open = True
+    try:
+        return _research_in_browser(
+            browser_skill, query, search_url,
+            cancelled=cancelled, spoiler_sensitive=spoiler_sensitive,
+        )
+    finally:
+        if not browser_was_open:
+            try:
+                browser_skill.close_browser()
+            except Exception as error:
+                print(f"{LOG_PREFIX} Não consegui fechar o navegador após a pesquisa: {error}")
+
+
+def _research_in_browser(browser_skill, query, search_url, *, cancelled, spoiler_sensitive):
     try:
         if not browser_skill.open_browser(search_url):
             return [] if spoiler_sensitive else _fallback_search(query)
@@ -1372,8 +1392,12 @@ class AutonomyManager:
         rng=None,
         interval_seconds=None,
         initial_delay_seconds=None,
+        should_run=None,
     ):
         self.resource_status = resource_status or (lambda: None)
+        # Gerenciador de funcionalidades: False adia só as execuções automáticas;
+        # pedidos explícitos do usuário continuam funcionando.
+        self.should_run = should_run or (lambda: True)
         self.is_busy = is_busy or (lambda: False)
         self.announce = announce
         self.rng = rng or random.Random()
@@ -2251,8 +2275,12 @@ class AutonomyManager:
                 self._wake.wait(min(remaining, 60.0))
                 self._wake.clear()
                 continue
-            if self._resources_safe() and not self.is_busy():
-                self.run_one()
+            if self.should_run() and self._resources_safe() and not self.is_busy():
+                from ..features import heavy_task
+
+                with heavy_task("autonomy") as livre:
+                    if livre:
+                        self.run_one()
             due_at = time.monotonic() + self.interval_seconds
 
 

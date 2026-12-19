@@ -132,5 +132,36 @@ class FacialCheckTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
+class FacialEconomyTests(unittest.TestCase):
+    def test_opencv_runs_single_threaded_by_default(self):
+        threads = facial_check.cv2.getNumThreads()
+        if not isinstance(threads, int):
+            self.skipTest("OpenCV simulado")
+        self.assertEqual(threads, 1)
+
+    def test_locked_screen_slows_detection(self):
+        with patch("betty.features.interval", return_value=0.2):
+            self.assertEqual(facial_check._intervalo_atual(False), 0.2)
+            self.assertEqual(facial_check._intervalo_atual(True), facial_check.INTERVALO_BLOQUEADO)
+
+    def test_profile_interval_is_used(self):
+        with patch("betty.features.interval", return_value=0.5):
+            self.assertEqual(facial_check._intervalo_atual(False), 0.5)
+
+    def test_recent_keyboard_activity_means_user_present(self):
+        from betty.skills import input_activity
+
+        reader = input_activity.InputActivityReader()
+        reader._last_activity = time.time()
+        with patch.object(input_activity, "get_reader", return_value=reader), \
+                patch.object(reader, "is_running", return_value=True):
+            self.assertTrue(facial_check._usuario_digitando())
+            reader._last_activity = time.time() - 10
+            self.assertFalse(facial_check._usuario_digitando())
+        with patch.object(input_activity, "get_reader", return_value=reader), \
+                patch.object(reader, "is_running", return_value=False):
+            self.assertFalse(facial_check._usuario_digitando())
+
+
 if __name__ == "__main__":
     unittest.main()
