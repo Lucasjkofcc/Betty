@@ -22,8 +22,19 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      - name: Instalar bibliotecas do sistema
+        # PortAudio é exigida ao importar o sounddevice (usado pelo main e pelo STT).
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libportaudio2
+
       - name: Instalar dependências do projeto
         run: uv sync
 
       - name: Executar testes
-        run: uv run --locked --with numpy --with ollama --with soundfile --with sounddevice --with watchdog python -m unittest discover -s tests -v
+        # Extras leves do grupo desktop que os testes importam. Os pesados (NeMo,
+        # Kokoro) ficam de fora: são carregados sob demanda e os testes não os usam.
+        run: >-
+          uv run --locked
+          --with numpy --with ollama --with soundfile --with sounddevice --with watchdog
+          --with opencv-python-headless --with scipy --with pandas
+          --with openmeteo-requests --with requests-cache --with retry-requests
+          python -m unittest discover -s tests -v
